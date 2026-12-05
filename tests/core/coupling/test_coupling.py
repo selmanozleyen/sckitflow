@@ -3,9 +3,12 @@ import ot as pot
 import pytest
 import torch
 from pydantic import ValidationError
-from scfit.registry import parse
 
-from sckitflow.core.coupling import FusedGromovWassersteinCouplingConfig, GromovWassersteinCouplingConfig
+from sckitflow.core.coupling import (
+    CouplingConfig,
+    FusedGromovWassersteinCouplingConfig,
+    GromovWassersteinCouplingConfig,
+)
 
 pytest.importorskip("ot")
 
@@ -182,18 +185,18 @@ def test_ot_quadratic_coupling_invalid_method_raises(quadratic_inputs):
 @pytest.mark.parametrize(
     "spec",
     [
-        {"type": "coupling.independent"},
-        {"type": "coupling.pot.exact", "num_iter_max": 50},
-        {"type": "coupling.pot.sinkhorn", "reg": 0.1},
-        {"type": "coupling.pot.partial", "m": 0.5, "num_iter_max": 50},
-        {"type": "coupling.pot.unbalanced", "reg_m": 2.0},
-        {"type": "coupling.pot.gromov_wasserstein", "max_iter": 5},
-        {"type": "coupling.pot.fused_gromov_wasserstein", "alpha": 0.3, "max_iter": 5},
+        {"type": "sckitflow.coupling.independent", "version": 1},
+        {"type": "sckitflow.coupling.pot.exact", "version": 1, "num_iter_max": 50},
+        {"type": "sckitflow.coupling.pot.sinkhorn", "version": 1, "reg": 0.1},
+        {"type": "sckitflow.coupling.pot.partial", "version": 1, "m": 0.5, "num_iter_max": 50},
+        {"type": "sckitflow.coupling.pot.unbalanced", "version": 1, "reg_m": 2.0},
+        {"type": "sckitflow.coupling.pot.gromov_wasserstein", "version": 1, "max_iter": 5},
+        {"type": "sckitflow.coupling.pot.fused_gromov_wasserstein", "version": 1, "alpha": 0.3, "max_iter": 5},
     ],
 )
 def test_coupling_config_builds_a_match_fn(spec, small_tensors):
     source, target = small_tensors
-    match_fn = parse(spec).build()
+    match_fn = CouplingConfig.from_spec(spec).build()
     src_idx, tgt_idx = match_fn(
         source_lin=source,
         target_lin=target,
@@ -207,15 +210,15 @@ def test_coupling_config_builds_a_match_fn(spec, small_tensors):
 @pytest.mark.parametrize(
     "spec",
     [
-        {"type": "coupling.pot.sinkhorn", "regg": 0.1},
-        {"type": "coupling.pot.exact", "reg": 0.1},
-        {"type": "coupling.pot.sinkhorn", "m": 0.5},
-        {"type": "coupling.pot.gromov_wasserstein", "alpha": 0.3},
+        {"type": "sckitflow.coupling.pot.sinkhorn", "version": 1, "regg": 0.1},
+        {"type": "sckitflow.coupling.pot.exact", "version": 1, "reg": 0.1},
+        {"type": "sckitflow.coupling.pot.sinkhorn", "version": 1, "m": 0.5},
+        {"type": "sckitflow.coupling.pot.gromov_wasserstein", "version": 1, "alpha": 0.3},
     ],
 )
 def test_coupling_config_rejects_settings_its_solver_ignores(spec):
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        parse(spec)
+        CouplingConfig.from_spec(spec)
 
 
 def test_independent_coupling_uses_quad_reps_and_the_smaller_side():

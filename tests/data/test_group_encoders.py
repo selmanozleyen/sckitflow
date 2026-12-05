@@ -36,11 +36,11 @@ class TestVocabularyIsExplicit:
 
     def test_datamanager_rejects_string_ids(self) -> None:
         with pytest.raises(ValueError, match="groups_encoding"):
-            DataManagerConfig(groups=("drug",), groups_encoding={"drug": "one-hot"})
+            DataManagerConfig(target_sample_rep="X", groups=("drug",), groups_encoding={"drug": "one-hot"})
 
 
 class TestPortableSpec:
-    """Every encoder round-trips through the scfit component registry."""
+    """Every encoder round-trips through the modelbinder component registry."""
 
     @pytest.mark.parametrize("encoder", ALL_ENCODERS)
     def test_spec_round_trip(self, encoder: GroupEncoderConfig) -> None:
@@ -50,7 +50,8 @@ class TestPortableSpec:
 
     def test_spec_is_json_shaped(self) -> None:
         assert AffineTransformerConfig(scale=2.0).to_spec() == {
-            "type": "group_encoder.affine",
+            "type": "sckitflow.group_encoder.affine",
+            "version": 1,
             "scale": 2.0,
             "shift": 0.0,
         }
@@ -58,8 +59,8 @@ class TestPortableSpec:
     @pytest.mark.parametrize(
         "spec",
         [
-            {"type": "group_encoder.affine", "scal": 2.0},  # typo'd field
-            {"type": "group_encoder.nope"},  # unknown type
+            {"type": "sckitflow.group_encoder.affine", "version": 1, "scal": 2.0},  # typo'd field
+            {"type": "sckitflow.group_encoder.nope", "version": 1},  # unknown type
         ],
     )
     def test_rejects_bad_spec(self, spec: dict) -> None:
@@ -106,7 +107,9 @@ class TestSerialization:
 
     def test_datamanager_round_trips(self) -> None:
         dm = DataManagerConfig(
-            groups=("cell_line",), groups_encoding={"cell_line": AffineTransformerConfig(scale=2.0, shift=1.0)}
+            target_sample_rep="X",
+            groups=("cell_line",),
+            groups_encoding={"cell_line": AffineTransformerConfig(scale=2.0, shift=1.0)},
         ).build()
 
         for restored in (pickle.loads(pickle.dumps(dm)), cloudpickle.loads(cloudpickle.dumps(dm))):

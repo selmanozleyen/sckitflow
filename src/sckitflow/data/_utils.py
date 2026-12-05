@@ -40,7 +40,7 @@ class _RepSchema:
 
     @staticmethod
     def _parse(value: Any) -> Rep:
-        # copy of annchain._fields.afield (string refusal, JSON list or acc reference); dedupe once a shared home exists
+        # copy of annchain._fields.afield (string refusal, JSON list or acc reference); dedupe: theislab/annchain#30
         if isinstance(value, str):
             raise ValueError(
                 f"reps are anndata.acc references, e.g. A.obsm['pca'], or in a config the JSON list [obsm, pca] "

@@ -160,3 +160,14 @@ def test_ilisi_and_kbet_match_scib_metrics():
     x, y = rng.normal(size=(300, 5)), rng.normal(0.5, 1, size=(300, 5))
     assert M.ilisi(x, y) == pytest.approx(0.737867, abs=1e-5)
     assert M.kbet(x, y) == pytest.approx(0.395)
+
+
+def test_metric_components_build_their_metric():
+    metric = M.MetricConfig.model_validate({"type": "sckitflow.metrics.energy_distance", "version": 1, "squared": True})
+    assert isinstance(metric, M.EnergyDistanceConfig)
+    built = metric.build()
+    assert isinstance(built, EnergyDistance) and built.squared
+    assert isinstance(
+        M.MetricConfig.model_validate({"type": "sckitflow.metrics.r_squared", "version": 1}).build(),
+        M.MeanAggregatedRSquared,
+    )

@@ -519,3 +519,29 @@ def test_validation_scores_score_can_be_overridden(dims):
     trainer, *_ = _scored_fit(dims, Many(), max_steps=4)
     assert trainer.callback_metrics["val1/n_groups"] == 2
     assert trainer.callback_metrics["val1/validation"] == 1  # the second validation
+
+
+def test_validation_scores_from_specs_and_plugin_components(dims):
+    """A score is a modelbinder component: sckitflow's by spec, another package's registered alike, both built in
+    `setup` with the fit's datamodule."""
+    from modelbinder.registry import component
+
+    from sckitflow.training import ScoreConfig, ValidationScores
+
+    @component("sckitflowtest.scores.n_obs")
+    class NObs(ScoreConfig):
+        offset: int = 0
+
+        def build(self, datamodule=None):
+            n = datamodule.adata.n_obs  # read from the data when built
+            return lambda groups: n + self.offset
+
+    scores = {
+        "kbet": {"type": "sckitflow.scores.kbet", "version": 1, "k": 5},
+        "n_obs": {"type": "sckitflowtest.scores.n_obs", "version": 1, "offset": 2},
+    }
+    callback = ValidationScores(scores)
+    assert callback.scores["kbet"].k == 5 and isinstance(callback.scores["n_obs"], NObs)
+    trainer, *_ = _scored_fit(dims, callback)
+    assert trainer.callback_metrics["val1/n_obs"] == 40 + 2
+    assert 0 <= trainer.callback_metrics["val1/kbet"] <= 1

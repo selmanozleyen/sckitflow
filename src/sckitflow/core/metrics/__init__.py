@@ -2,8 +2,12 @@ from functools import partial
 
 from sckitflow.core.metrics._metrics import (
     EnergyDistance,
+    EnergyDistanceConfig,
     MaximumMeanDiscrepancy,
+    MaximumMeanDiscrepancyConfig,
     MeanAggregatedRSquared,
+    MeanAggregatedRSquaredConfig,
+    MetricConfig,
     energy_distance,
     maximum_mean_discrepancy,
     r_squared,
@@ -29,6 +33,10 @@ METRICS_REGISTRY = {
 
 __all__ = [
     "EnergyDistance",
+    "EnergyDistanceConfig",
+    "MaximumMeanDiscrepancyConfig",
+    "MeanAggregatedRSquaredConfig",
+    "MetricConfig",
     "MaximumMeanDiscrepancy",
     "MeanAggregatedRSquared",
     "METRICS_REGISTRY",

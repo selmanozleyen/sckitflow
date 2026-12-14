@@ -1,6 +1,7 @@
 from typing import Any
 
 import torch
+from modelbinder.registry import ComponentConfig, component
 from torchmetrics import Metric
 
 __all__ = [
@@ -11,6 +12,10 @@ __all__ = [
     "EnergyDistance",
     "MaximumMeanDiscrepancy",
     "MeanAggregatedRSquared",
+    "MetricConfig",
+    "EnergyDistanceConfig",
+    "MaximumMeanDiscrepancyConfig",
+    "MeanAggregatedRSquaredConfig",
 ]
 
 
@@ -133,3 +138,47 @@ class MeanAggregatedRSquared(Metric):
 
     def compute(self) -> Any:
         return self.r2_sum / self.total
+
+
+class MetricConfig(ComponentConfig):
+    """Family base of the streaming validation metrics, as specs.
+
+    ``build`` gives the ``torchmetrics`` metric the :class:`~sckitflow.training.TrainingPlan` updates on every
+    validation batch.
+
+    Another package adds one with ``@component("<package>.metrics.<name>")`` on a subclass, and its
+    ``modelbinder.components`` entry point.
+    """
+
+    def build(self) -> Metric:
+        raise NotImplementedError
+
+
+@component("sckitflow.metrics.energy_distance")
+class EnergyDistanceConfig(MetricConfig):
+    """:class:`EnergyDistance`; ``squared=True`` is CellFlow's and scPerturb's E-distance."""
+
+    max_samples: int | None = None
+    squared: bool = False
+
+    def build(self) -> EnergyDistance:
+        return EnergyDistance(max_samples=self.max_samples, squared=self.squared)
+
+
+@component("sckitflow.metrics.mmd")
+class MaximumMeanDiscrepancyConfig(MetricConfig):
+    """:class:`MaximumMeanDiscrepancy`."""
+
+    gammas: tuple[float, ...] = _GAMMAS
+    max_samples: int | None = None
+
+    def build(self) -> MaximumMeanDiscrepancy:
+        return MaximumMeanDiscrepancy(gammas=list(self.gammas), max_samples=self.max_samples)
+
+
+@component("sckitflow.metrics.r_squared")
+class MeanAggregatedRSquaredConfig(MetricConfig):
+    """:class:`MeanAggregatedRSquared`."""
+
+    def build(self) -> MeanAggregatedRSquared:
+        return MeanAggregatedRSquared()

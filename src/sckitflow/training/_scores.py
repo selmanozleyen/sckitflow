@@ -9,16 +9,43 @@ log through the plan, so ``ModelCheckpoint`` and ``EarlyStopping`` can monitor t
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
+from typing import TYPE_CHECKING
 
 import lightning.pytorch as pl
 import numpy as np
 import torch
+from modelbinder.registry import ComponentConfig, component
 
 from sckitflow.core.metrics import _populations as P
-from sckitflow.core.metrics._metrics import energy_distance, maximum_mean_discrepancy, r_squared
+from sckitflow.core.metrics._metrics import _GAMMAS, energy_distance, maximum_mean_discrepancy, r_squared
 from sckitflow.training._plan import ValidationOutput
 
-__all__ = ["Group", "Score", "ValidationScores", "pooled", "per_group", "pseudobulk", "SCORES_REGISTRY"]
+if TYPE_CHECKING:
+    from sckitflow.data import FlowDataModule
+
+__all__ = [
+    "Group",
+    "Score",
+    "ScoreConfig",
+    "ValidationScores",
+    "pooled",
+    "per_group",
+    "pseudobulk",
+    "SCORES_REGISTRY",
+    "C2STScoreConfig",
+    "ILISIScoreConfig",
+    "KBETScoreConfig",
+    "SourceDependenceScoreConfig",
+    "EnergyDistanceScoreConfig",
+    "MMDScoreConfig",
+    "RSquaredScoreConfig",
+    "DeltaRSquaredScoreConfig",
+    "SinkhornDivergenceScoreConfig",
+    "WMSEScoreConfig",
+    "R2DeltaScoreConfig",
+    "VarianceRecoveryScoreConfig",
+]
 
 
 @dataclass(frozen=True)
@@ -123,23 +150,159 @@ def _per_group_delta_r_squared(groups: Sequence[Group]) -> float:
     return float(np.nanmean([_delta_r_squared(g.pred, g.target, g.source) for g in groups]))
 
 
-SCORES_REGISTRY: dict[str, Score] = {
+class ScoreConfig(ComponentConfig):
+    """Family base of the whole-pass validation scores, as specs: ``build`` gives the :data:`Score`.
+
+    ``build`` gets the fit's datamodule (``trainer.datamodule``, ``None`` without one), for a score that reads data
+    when it is built, e.g. obs labels through :attr:`Group.target_row` or per-group feature weights. Another package
+    adds one with ``@component("<package>.scores.<name>")`` on a subclass, and its ``modelbinder.components`` entry
+    point.
+    """
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        raise NotImplementedError
+
+
+class _PooledScoreConfig(ScoreConfig):
+    max_cells: int = 4096
+    seed: int = 0
+
+
+@component("sckitflow.scores.c2st")
+class C2STScoreConfig(_PooledScoreConfig):
+    """:func:`~sckitflow.core.metrics.c2st` of every group pooled against the target cells."""
+
+    cv: int = 5
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        return pooled(partial(P.c2st, cv=self.cv, seed=self.seed), max_cells=self.max_cells, seed=self.seed)
+
+
+@component("sckitflow.scores.ilisi")
+class ILISIScoreConfig(_PooledScoreConfig):
+    """:func:`~sckitflow.core.metrics.ilisi` of every group pooled against the target cells."""
+
+    k: int = 90
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        return pooled(partial(P.ilisi, k=self.k, seed=self.seed), max_cells=self.max_cells, seed=self.seed)
+
+
+@component("sckitflow.scores.kbet")
+class KBETScoreConfig(_PooledScoreConfig):
+    """:func:`~sckitflow.core.metrics.kbet` of every group pooled against the target cells."""
+
+    k: int = 50
+    alpha: float = 0.05
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        fn = partial(P.kbet, k=self.k, alpha=self.alpha, seed=self.seed)
+        return pooled(fn, max_cells=self.max_cells, seed=self.seed)
+
+
+@component("sckitflow.scores.source_dependence")
+class SourceDependenceScoreConfig(_PooledScoreConfig):
+    """:func:`~sckitflow.core.metrics.source_dependence` of every group's predictions on their source cells."""
+
+    cv: int = 5
+    n_permutations: int = 20
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        fn = partial(P.source_dependence, cv=self.cv, n_permutations=self.n_permutations, seed=self.seed)
+        return pooled(fn, on="source", max_cells=self.max_cells, seed=self.seed)
+
+
+@component("sckitflow.scores.energy_distance")
+class EnergyDistanceScoreConfig(ScoreConfig):
+    """The energy distance per group, averaged over groups; ``squared``: CellFlow's E-distance."""
+
+    squared: bool = True
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        return per_group(_torch(energy_distance, squared=self.squared))
+
+
+@component("sckitflow.scores.mmd")
+class MMDScoreConfig(ScoreConfig):
+    """The MMD per group, averaged over groups."""
+
+    gammas: tuple[float, ...] = _GAMMAS
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        return per_group(_torch(maximum_mean_discrepancy, gammas=self.gammas))
+
+
+@component("sckitflow.scores.r_squared")
+class RSquaredScoreConfig(ScoreConfig):
+    """R² of the mean profiles per group, averaged over groups."""
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        return per_group(_torch(r_squared))
+
+
+@component("sckitflow.scores.delta_r_squared")
+class DeltaRSquaredScoreConfig(ScoreConfig):
+    """R² of the mean changes from each group's source mean, averaged over groups."""
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        return _per_group_delta_r_squared
+
+
+@component("sckitflow.scores.sinkhorn_divergence")
+class SinkhornDivergenceScoreConfig(ScoreConfig):
+    """:func:`~sckitflow.core.metrics.sinkhorn_divergence` per group, averaged over groups."""
+
+    epsilon: float = 1e-2
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        return per_group(partial(P.sinkhorn_divergence, epsilon=self.epsilon))
+
+
+@component("sckitflow.scores.wmse")
+class WMSEScoreConfig(ScoreConfig):
+    """:func:`~sckitflow.core.metrics.wmse` of the pseudobulk deltas, uniform weights, averaged over groups.
+
+    For per-group weights, ``pseudobulk(wmse, weights)``.
+    """
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        return pseudobulk(P.wmse, aggregate=np.nanmean)
+
+
+@component("sckitflow.scores.r2_delta")
+class R2DeltaScoreConfig(ScoreConfig):
+    """:func:`~sckitflow.core.metrics.weighted_r2` of the pseudobulk deltas, uniform weights, median over groups."""
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        return pseudobulk(P.weighted_r2)
+
+
+@component("sckitflow.scores.variance_recovery")
+class VarianceRecoveryScoreConfig(ScoreConfig):
+    """:func:`~sckitflow.core.metrics.variance_recovery` across the groups' pseudobulk deltas."""
+
+    def build(self, datamodule: "FlowDataModule | None" = None) -> Score:
+        return _variance_recovery
+
+
+SCORES_REGISTRY: dict[str, ScoreConfig] = {
     # CITESeq-Imputation: every group pooled against the real cells, or the predictions against their sources
-    "c2st": pooled(P.c2st),
-    "ilisi": pooled(P.ilisi),
-    "kbet": pooled(P.kbet),
-    "source_dependence": pooled(P.source_dependence, on="source"),
+    "c2st": C2STScoreConfig(),
+    "ilisi": ILISIScoreConfig(),
+    "kbet": KBETScoreConfig(),
+    "source_dependence": SourceDependenceScoreConfig(),
     # CellFlow: per group, averaged over groups
-    "e-dist-sq": per_group(_torch(energy_distance, squared=True)),
-    "mmd": per_group(_torch(maximum_mean_discrepancy)),
-    "r_squared": per_group(_torch(r_squared)),
-    "sinkhorn_div": per_group(P.sinkhorn_divergence),
-    "delta_r_squared": _per_group_delta_r_squared,  # the mean change from the control mean
-    # cf-train: pseudobulk deltas across groups; weighted with `pseudobulk(P.wmse, weights)`
-    "wmse": pseudobulk(P.wmse, aggregate=np.nanmean),
-    "r2_delta": pseudobulk(P.weighted_r2),
-    "variance_recovery": _variance_recovery,
+    "e-dist-sq": EnergyDistanceScoreConfig(),
+    "mmd": MMDScoreConfig(),
+    "r_squared": RSquaredScoreConfig(),
+    "sinkhorn_div": SinkhornDivergenceScoreConfig(),
+    "delta_r_squared": DeltaRSquaredScoreConfig(),
+    # cf-train: pseudobulk deltas across groups
+    "wmse": WMSEScoreConfig(),
+    "r2_delta": R2DeltaScoreConfig(),
+    "variance_recovery": VarianceRecoveryScoreConfig(),
 }
+"""Short names for the default configs of sckitflow's scores."""
 
 
 class ValidationScores(pl.Callback):
@@ -155,9 +318,10 @@ class ValidationScores(pl.Callback):
 
     To score differently -- many scalars from one call, figures, schedules of its own -- override :meth:`score`.
 
-    :param scores: Names from :data:`SCORES_REGISTRY`, or ``{name: Score}`` -- e.g.
-        ``{"wmse_w": pseudobulk(wmse, weights)}``, or a function of :class:`Group` reading obs labels through
-        ``target_row``.
+    :param scores: Names from :data:`SCORES_REGISTRY`, or ``{name: score}``, a score being a :class:`ScoreConfig`,
+        its spec (``{"type": "sckitflow.scores.kbet", "version": 1, "k": 30}``, another package's types too), or a
+        :data:`Score` itself, e.g. ``pseudobulk(wmse, weights)``. Configs are built in ``setup``, with the fit's
+        datamodule.
     :param every: Score every this many validations; the others keep nothing.
     :param max_cells: Keep at most this many cells per group, each with every prediction sample.
     """
@@ -165,10 +329,23 @@ class ValidationScores(pl.Callback):
     def __init__(
         self, scores: Sequence[str] | Mapping[str, Score] = (), *, every: int = 1, max_cells: int = 4096
     ) -> None:
-        self.scores = dict(scores) if isinstance(scores, Mapping) else {name: SCORES_REGISTRY[name] for name in scores}
+        if not isinstance(scores, Mapping):
+            scores = {name: SCORES_REGISTRY[name] for name in scores}
+        self.scores: dict[str, ScoreConfig | Score] = {
+            name: ScoreConfig.model_validate(score) if isinstance(score, Mapping) else score
+            for name, score in scores.items()
+        }
+        self._built: dict[str, Score] = {}
         self.every, self.max_cells = every, max_cells
         self.validations = 0  # finished validations of a fit, sanity checks and `trainer.validate` not counted
         self._kept: dict[str, dict[tuple | None, dict[str, list[np.ndarray]]]] = {}
+
+    def setup(self, trainer: pl.Trainer, pl_module: pl.LightningModule, stage: str) -> None:
+        datamodule = getattr(trainer, "datamodule", None)
+        self._built = {
+            name: score.build(datamodule) if isinstance(score, ScoreConfig) else score
+            for name, score in self.scores.items()
+        }
 
     def _due(self, trainer: pl.Trainer) -> bool:
         if trainer.sanity_checking:
@@ -224,4 +401,4 @@ class ValidationScores(pl.Callback):
         ``self.validations`` counts the validations before this one; ``trainer.state.fn == "validate"`` marks a
         ``trainer.validate`` run.
         """
-        return {name: score(groups) for name, score in self.scores.items()}
+        return {name: score(groups) for name, score in self._built.items()}

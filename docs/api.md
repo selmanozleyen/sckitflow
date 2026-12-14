@@ -70,6 +70,7 @@
     training.TrainingPlan
     training.ValidationOutput
     training.ValidationScores
+    training.ScoreConfig
     training.Group
     training.pooled
     training.per_group
@@ -252,6 +253,7 @@
     core.metrics.EnergyDistance
     core.metrics.MaximumMeanDiscrepancy
     core.metrics.MeanAggregatedRSquared
+    core.metrics.MetricConfig
     core.metrics.energy_distance
     core.metrics.maximum_mean_discrepancy
     core.metrics.r_squared

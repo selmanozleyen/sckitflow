@@ -7,6 +7,7 @@ checkpointing -- comes from Lightning. This file only says what one step is.
 
 import copy
 import warnings
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypedDict
 
@@ -17,24 +18,25 @@ from sckitflow._predict import prediction_record
 from sckitflow._random import PREDICT, TRAIN, VALIDATE, generators
 from sckitflow.core._types import StepData
 from sckitflow.core.methods._base import SupportsInference, SupportsTraining
-from sckitflow.core.metrics import MetricConfig
 
 __all__ = ["TrainingPlan", "ValidationOutput"]
 
 
 class ValidationOutput(TypedDict):
-    """What :meth:`TrainingPlan.validation_step` returns.
+    """What :meth:`TrainingPlan.validation_step` and :meth:`TrainingPlan.test_step` return.
 
-    Lightning hands it to every callback's ``on_validation_batch_end`` as ``outputs``.
+    Lightning hands it to every callback's ``on_validation_batch_end`` (``on_test_batch_end``) as ``outputs``, and
+    an evaluation callback passes it by keyword to each torchmetrics metric's ``update``, which takes the names it
+    accepts (``preds`` and ``target`` for torchmetrics' own).
 
-    One validation batch is one group. ``pred`` holds every sample of every cell, sample-major
-    (sample 0 of every cell, then sample 1, ...); ``source``, ``source_row`` and ``target_row`` are the
-    batch's, and ``source`` and ``source_row`` are repeated per sample so they stay row-aligned to ``pred``.
+    One batch is one group. ``preds`` holds every sample of every cell, sample-major (sample 0 of every cell, then
+    sample 1, ...); ``source``, ``source_row`` and ``target_row`` are the batch's, and ``source`` and ``source_row``
+    are repeated per sample so they stay row-aligned to ``preds``.
     """
 
-    val_name: str
-    group: tuple | None  # the group's ``group_by`` values
-    pred: torch.Tensor  # after ``pred_transform``
+    val_name: str  # the validation set's name, or "test"
+    group: int | None  # an id of the group's ``group_by`` values, the same on every process
+    preds: torch.Tensor  # after ``pred_transform``
     target: torch.Tensor  # after ``target_transform``
     source: torch.Tensor | None  # untransformed: its space may differ from the target's
     source_row: torch.Tensor | None  # with ``return_index=True``
@@ -58,13 +60,14 @@ class TrainingPlan(pl.LightningModule):
     :param lr_scheduler: Optional scheduler for that optimizer.
     :param lr_scheduler_interval: ``"step"`` or ``"epoch"``; how often Lightning
         steps the scheduler.
-    :param inference_method: The method used for validation. When `None`,
-        validation produces nothing. Otherwise, with metrics or a
-        :class:`~sckitflow.training.ValidationScores` callback, every validation
-        batch is predicted and returned as a :class:`ValidationOutput`.
-    :param metrics: ``{name: torchmetrics.Metric}``, or ``{name: MetricConfig}``
-        to build, scored on every validation batch, with one copy per
-        validation set. Registered as submodules, so Lightning moves them.
+    :param inference_method: The method used for validation and testing. When
+        `None`, validation produces nothing. Otherwise, with metrics or
+        ``return_outputs``, every validation batch is predicted.
+    :param metrics: ``{name: torchmetrics.Metric}`` scored on every validation
+        batch, with one copy per validation set. Registered as submodules, so
+        Lightning moves them.
+    :param return_outputs: Predict every validation batch and return it as a
+        :class:`ValidationOutput`, for an evaluation callback.
     :param val_names: Names of the validation sets, positionally matching the
         ``val_dataloaders`` handed to ``lightning.Trainer``. Lightning
         identifies those by index; metrics are logged under a name.
@@ -84,12 +87,13 @@ class TrainingPlan(pl.LightningModule):
         lr_scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
         lr_scheduler_interval: str = "step",
         inference_method: SupportsInference | None = None,
-        metrics: Mapping[str, torch.nn.Module | MetricConfig] | None = None,
+        metrics: Mapping[str, torch.nn.Module] | None = None,
         val_names: Sequence[str] = ("val",),
         pred_transform: Callable[[Any], Any] | None = None,
         target_transform: Callable[[Any], Any] | None = None,
         predict_kwargs: dict[str, Any] | None = None,
         seed: int = 0,
+        return_outputs: bool = False,
     ) -> None:
         super().__init__()
         self.training_method = training_method
@@ -104,18 +108,13 @@ class TrainingPlan(pl.LightningModule):
         # one copy per validation set, so sets are scored apart; `ModuleDict` so they ride along to the accelerator
         self.metrics = (
             torch.nn.ModuleDict(
-                {
-                    val: torch.nn.ModuleDict(
-                        {k: m.build() if isinstance(m, MetricConfig) else copy.deepcopy(m) for k, m in metrics.items()}
-                    )
-                    for val in self._val_names
-                }
+                {val: torch.nn.ModuleDict({k: copy.deepcopy(m) for k, m in metrics.items()}) for val in self._val_names}
             )
             if metrics
             else None
         )
         self._scored: set[str] = set()  # validation sets that saw a batch this epoch
-        self.validation_outputs = False  # set by `ValidationScores`
+        self.return_outputs = return_outputs
 
         self._optimizer = optimizer
         self._lr_scheduler = lr_scheduler
@@ -152,21 +151,21 @@ class TrainingPlan(pl.LightningModule):
     def validation_step(self, batch: StepData, batch_idx: int, dataloader_idx: int = 0) -> ValidationOutput | None:
         """Predicts one validation batch, updates the metrics, and returns the batch for callbacks.
 
-        Predicts only with metrics, or when :attr:`validation_outputs` is set, as :class:`ValidationScores` does.
+        Predicts only with metrics or ``return_outputs``.
         """
-        if self.inference_method is None or (self.metrics is None and not self.validation_outputs):
+        if self.inference_method is None or (self.metrics is None and not self.return_outputs):
             return None
 
         val_name = self._val_names[dataloader_idx]
         output = self._evaluation_output(batch, batch_idx, dataloader_idx, val_name)
         if self.metrics is not None:
             for metric in self.metrics[val_name].values():
-                metric.update(output["pred"], output["target"])
+                metric.update(output["preds"], output["target"])
             self._scored.add(val_name)
         return output
 
     def test_step(self, batch: StepData, batch_idx: int) -> ValidationOutput:
-        """Return held-out predictions for a whole-pass score callback."""
+        """Predicts one batch of the held-out split, for an evaluation callback."""
         if self.inference_method is None:
             raise ValueError("Testing requires an inference method.")
         return self._evaluation_output(batch, batch_idx, 0, "test")
@@ -195,8 +194,8 @@ class TrainingPlan(pl.LightningModule):
 
         return ValidationOutput(
             val_name=split_name,
-            group=batch.get("group"),
-            pred=preds.detach(),
+            group=None if batch.get("group") is None else zlib.crc32(repr(batch["group"]).encode()),
+            preds=preds.detach(),
             target=targets.detach(),
             source=per_sample(batch.get("source_state")),
             source_row=per_sample(batch.get("source_row")),

@@ -12,10 +12,8 @@ and this project adheres to [Semantic Versioning][].
 
 ### Added
 
-- Validation metrics and scores are modelbinder components (`MetricConfig`, `ScoreConfig`; `sckitflow.metrics.*`, `sckitflow.scores.*`), so configs name them by spec and other packages register their own
-- `ValidationScores` (`sckitflow.training`), a Lightning callback that scores each validation set from all the groups it saw (CITESeq-Imputation's C2ST, iLISI, kBET and source dependence, CellFlow's per-condition distances, cf-train's pseudobulk delta scores) and logs them through the plan, for `ModelCheckpoint` and `EarlyStopping`; the score functions are in `sckitflow.core.metrics`
-- `FlowDataModule(test_split=...)` holds a split out of training and validation, and `trainer.test` scores it with the same `ValidationScores`, logged as `test/{name}`
-- `TrainingPlan.validation_step` returns a `ValidationOutput` (predictions, targets, row-aligned sources, rows, group) for callbacks, and `TrainingPlan(metrics=...)` also takes `MetricConfig`s
+- `FlowDataModule(test_split=...)` holds a split out of training and validation for `trainer.test`; `TrainingPlan.test_step` predicts it
+- `TrainingPlan(return_outputs=True)`: `validation_step` and `test_step` return a `ValidationOutput` (`preds`, `target`, row-aligned `source`, rows, a `group` id) for an evaluation callback, whose torchmetrics metrics take it by keyword
 - Every batch carries its group's `group_by` values as `step_data["group"]`
 - `NeuralFieldMixin.encode_condition(condition_dict)`: the condition encoder's embedding alone, without the source encoder, for CellFlow's `get_condition_embedding`; `None` for a field without a condition encoder
 - `METRICS_REGISTRY` gains CellFlow's validation scores: `"r_squared"` (`MeanAggregatedRSquared`, R² of the predicted mean profile against the target's, averaged over groups) and `"e-dist-sq"`, the E-distance on squared distances as scPerturb and CellFlow compute it (`EnergyDistance(squared=True)`)

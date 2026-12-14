@@ -69,12 +69,6 @@
 
     training.TrainingPlan
     training.ValidationOutput
-    training.ValidationScores
-    training.ScoreConfig
-    training.Group
-    training.pooled
-    training.per_group
-    training.pseudobulk
     training.predict_adata
 ```
 
@@ -252,20 +246,7 @@
 
     core.metrics.EnergyDistance
     core.metrics.MaximumMeanDiscrepancy
-    core.metrics.MeanAggregatedRSquared
-    core.metrics.MetricConfig
-    core.metrics.energy_distance
-    core.metrics.maximum_mean_discrepancy
-    core.metrics.r_squared
     core.metrics.rbf_kernel_torch
-    core.metrics.c2st
-    core.metrics.ilisi
-    core.metrics.kbet
-    core.metrics.source_dependence
-    core.metrics.sinkhorn_divergence
-    core.metrics.wmse
-    core.metrics.weighted_r2
-    core.metrics.variance_recovery
 ```
 
 ## `sckitflow.core.surrogate`

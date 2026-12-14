@@ -13,13 +13,12 @@ from anndata.acc import A
 from sckitflow._predict import predict_adata
 from sckitflow.core._types import PredictionData
 from sckitflow.core.methods import CFMTraining, ODEInference, ODEInferenceConfig
-from sckitflow.core.metrics import EnergyDistance, EnergyDistanceConfig, MeanAggregatedRSquared
 from sckitflow.core.nn import MLPConfig, NeuralVelocity, NeuralVelocityConfig
 from sckitflow.core.nn.blocks._time_features import TorchCFMTimeFeaturesConfig
 from sckitflow.data import DataManagerConfig, FlowDataModule
 from sckitflow.data._dims import DataDimensions
 from sckitflow.data._group_encoders import OneHotEncoderConfig
-from sckitflow.training import SCORES_REGISTRY, ScoreConfig, TrainingPlan, ValidationScores
+from sckitflow.training import TrainingPlan
 
 DRUGS = ("control", "a", "b", "c")
 GROUPS = {"groups": ("cell_line",), "groups_encoding": {"cell_line": OneHotEncoderConfig(categories=("c1", "c2"))}}
@@ -431,140 +430,48 @@ def test_predict_adata_names_source_cells(dims, batch_size):
         assert list(obs["source_obs_name"]) == [controls[cell_line][i % 2] for i in range(5)]
 
 
-def _scored_fit(dims, callback, *, inference=None, metrics=None, **trainer_kwargs):
-    inference = inference or _inference(_module(), dims)
-    plan = TrainingPlan(
-        CFMTraining(inference.module, dims=dims),
-        torch.optim.SGD(inference.module.parameters(), lr=0.1),
-        inference_method=inference,
-        metrics=metrics,
-        val_names=("val1", "val2"),
-    )
-    dmod = _datamodule(_adata(), **GROUPS, split_by="split", control_values_dict={"drug": "control"})
-    kwargs = {"max_steps": 2, "val_check_interval": 2, "check_val_every_n_epoch": None, "num_sanity_val_steps": 0}
-    trainer = _trainer(callbacks=[callback], **kwargs | trainer_kwargs)
-    trainer.fit(plan, datamodule=dmod)
-    return trainer, plan, dmod
-
-
 def _val_batch(plan_kwargs=None):
     """A plan whose inference draws three samples per cell, and a batch of its first validation set."""
     inference = _noise_inference(_dims(), n_samples=3)
     plan = TrainingPlan(CFMTraining(inference.module, dims=_dims()), inference_method=inference, **(plan_kwargs or {}))
     dmod = _datamodule(_adata(), **GROUPS, split_by="split", control_values_dict={"drug": "control"})
     dmod.setup("fit")
-    return plan, next(iter(dmod.val_dataloader()[0]))
+    return plan, dmod
 
 
-def test_validation_step_returns_the_batch_row_aligned():
-    plan, batch = _val_batch()
-    plan.validation_outputs = True
+def test_validation_step_returns_named_outputs_row_aligned():
+    plan, dmod = _val_batch({"return_outputs": True})
+    batch = next(iter(dmod.val_dataloader()[0]))
     out = plan.validation_step(batch, 0)
 
     n = len(batch["target_state"])
     assert out["val_name"] == plan._val_names[0]
-    assert out["group"] == batch["group"] and batch["group"][1] == "b"  # (cell_line, drug); val1 is drug `b`
-    assert out["pred"].shape == (3 * n, 2) and out["target"].shape == (n, 2)
-    torch.testing.assert_close(out["source"], batch["source_state"].repeat(3, 1))  # sample-major, as `pred`
+    assert out["preds"].shape == (3 * n, 2) and out["target"].shape == (n, 2)
+    torch.testing.assert_close(out["source"], batch["source_state"].repeat(3, 1))  # sample-major, as `preds`
 
 
-def test_validation_step_predicts_only_for_metrics_or_scores():
-    plan, batch = _val_batch()
-    assert plan.validation_step(batch, 0) is None  # an inference method kept only to predict: no ODE solve
+def test_group_ids_are_the_same_for_a_group_and_apart_between_groups():
+    plan, dmod = _val_batch({"return_outputs": True})
+    ids = {}
+    for batch in dmod.val_dataloader()[0]:
+        ids.setdefault(batch["group"], set()).add(plan.validation_step(batch, 0)["group"])
+    assert len(ids) == 2 and all(len(v) == 1 for v in ids.values())  # (c1, b) and (c2, b): one id each
+    assert len(set.union(*ids.values())) == 2
+    assert all(isinstance(i, int) for i in set.union(*ids.values()))
+
+
+def test_validation_step_predicts_only_when_asked():
+    plan, dmod = _val_batch()
+    assert plan.validation_step(next(iter(dmod.val_dataloader()[0])), 0) is None  # no metrics, outputs not asked for
 
 
 def test_validation_step_refuses_rows_that_are_no_whole_number_of_samples():
-    plan, batch = _val_batch({"pred_transform": lambda x: x[1:]})
-    plan.validation_outputs = True
+    plan, dmod = _val_batch({"pred_transform": lambda x: x[1:], "return_outputs": True})
     with pytest.raises(ValueError, match="no whole number of samples"):
-        plan.validation_step(batch, 0)
+        plan.validation_step(next(iter(dmod.val_dataloader()[0])), 0)
 
 
-def test_plan_builds_metric_configs():
-    plan, _ = _val_batch({"metrics": {"e": EnergyDistanceConfig(squared=True)}, "val_names": ("a", "b")})
-    assert isinstance(plan.metrics["a"]["e"], EnergyDistance) and plan.metrics["a"]["e"].squared
-    assert plan.metrics["a"]["e"] is not plan.metrics["b"]["e"]
-
-
-def test_validation_scores_log_every_registered_score(dims):
-    trainer, *_ = _scored_fit(dims, ValidationScores(list(SCORES_REGISTRY), max_cells=64))
-    logged = trainer.callback_metrics
-    assert {f"{val}/{name}" for val in ("val1", "val2") for name in SCORES_REGISTRY} <= set(logged)
-    assert torch.isfinite(logged["val1/e-dist-sq"]) and 0 <= logged["val1/c2st"] <= 1
-
-
-def test_validation_scores_one_name():
-    assert list(ValidationScores("c2st").scores) == ["c2st"]
-
-
-def test_validation_scores_every_validation_and_on_validate(dims):
-    seen = []
-
-    def spy(groups):
-        seen.append(sorted(g.group for g in groups))
-        return float(len(seen))
-
-    callback = ValidationScores({"spy": spy})
-    trainer, plan, dmod = _scored_fit(dims, callback, max_steps=8)  # four validations
-    assert len(seen) == 4 * 2  # two validation sets each
-    assert callback.state_dict() == {"validations": 4}
-    trainer.validate(plan, datamodule=dmod)  # e.g. the best checkpoint's
-    assert len(seen) == 5 * 2 and callback.validations == 4  # `validate` is not counted
-    assert seen[0] == [("c1", "b"), ("c2", "b")]  # every group of val1 the pass sampled
-
-
-def test_validation_scores_keep_max_cells_with_every_sample(dims):
-    kept = []
-    callback = ValidationScores({"spy": lambda groups: kept.extend(groups) or 0.0}, max_cells=2)
-    _scored_fit(dims, callback, inference=_noise_inference(dims, n_samples=3))
-
-    assert kept and all(len(g.target) == 2 and len(g.pred) == 3 * 2 for g in kept)
-    for g in kept:  # every sample of the same two cells: each sample's block holds the same sources
-        source = g.source.reshape(3, 2, -1)
-        np.testing.assert_array_equal(source[0], source[1])
-        np.testing.assert_array_equal(source[0], source[2])
-
-
-def test_validation_scores_refuse_a_name_a_plan_metric_has(dims):
-    with pytest.raises(ValueError, match="name both a plan metric and a score"):
-        _scored_fit(dims, ValidationScores(["r_squared"]), metrics={"r_squared": MeanAggregatedRSquared()})
-
-
-def test_validation_scores_score_can_be_overridden(dims):
-    class Many(ValidationScores):
-        def score(self, val_name, groups, trainer, pl_module):
-            return {"n_groups": len(groups), "validation": self.validations}
-
-    trainer, *_ = _scored_fit(dims, Many(), max_steps=4)
-    assert trainer.callback_metrics["val1/n_groups"] == 2
-    assert trainer.callback_metrics["val1/validation"] == 1  # the second validation
-
-
-def test_validation_scores_from_specs_and_plugin_components(dims):
-    """A score is a modelbinder component: sckitflow's by spec, another package's registered alike, both built in
-    `setup` with the fit's datamodule."""
-    from modelbinder.registry import component
-
-    @component("sckitflowtest.scores.n_obs")
-    class NObs(ScoreConfig):
-        offset: int = 0
-
-        def build(self, datamodule=None):
-            n = datamodule.adata.n_obs  # read from the data when built
-            return lambda groups: n + self.offset
-
-    scores = {
-        "kbet": {"type": "sckitflow.scores.kbet", "version": 1, "k": 5},
-        "n_obs": {"type": "sckitflowtest.scores.n_obs", "version": 1, "offset": 2},
-    }
-    callback = ValidationScores(scores)
-    assert callback.scores["kbet"].k == 5 and isinstance(callback.scores["n_obs"], NObs)
-    trainer, *_ = _scored_fit(dims, callback)
-    assert trainer.callback_metrics["val1/n_obs"] == 40 + 2
-    assert 0 <= trainer.callback_metrics["val1/kbet"] <= 1
-
-
-def test_scores_on_held_out_split(dims):
+def test_test_split_is_tested_not_validated(dims):
     adata = _adata()
     dm = _datamodule(adata, **GROUPS, split_by="split", control_values_dict={"drug": "control"}).dm
     dmod = FlowDataModule.from_adata(adata, dm, test_split="val2", batch_size=8)
@@ -573,11 +480,16 @@ def test_scores_on_held_out_split(dims):
     inference = _inference(_module(), dims)
     plan = TrainingPlan(CFMTraining(inference.module, dims=dims), inference_method=inference, val_names=dmod.val_names)
 
-    def score(groups):
-        assert {g.group[1] for g in groups} == {"c"}
-        return len(groups)
+    class Record(pl.Callback):
+        def __init__(self):
+            self.outputs = []
 
-    callback = ValidationScores({"groups": score})
-    trainer = _trainer(callbacks=[callback])
-    assert trainer.test(plan, datamodule=dmod) == [{"test/groups": 2.0}]
-    assert callback.validations == 0
+        def on_test_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
+            self.outputs.append((batch["group"], outputs))
+
+    record = Record()
+    _trainer(callbacks=[record]).test(plan, datamodule=dmod)
+    assert {group[1] for group, _ in record.outputs} == {"c"}  # val2 is drug `c`
+    assert {out["val_name"] for _, out in record.outputs} == {"test"}
+    with pytest.raises(ValueError, match="held out of training and validation"):
+        FlowDataModule.from_adata(adata, dm, test_split="val2", val_splits=("val2",))

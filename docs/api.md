@@ -69,6 +69,7 @@
 
     training.TrainingPlan
     training.predict_adata
+    training.encode_conditions
 ```
 
 ## `sckitflow.core.methods`

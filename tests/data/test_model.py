@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 
+import numpy as np
 import pandas as pd
 import pytest
 import torch
@@ -13,11 +14,12 @@ from tests.data.shared import with_split
 from sckitflow import Model, ModelConfig
 from sckitflow.core.methods.inference._ode import ODEInferenceConfig
 from sckitflow.core.methods.training._cfm import CFMTrainingConfig
+from sckitflow.core.nn import MLPConfig, MLPEncoderConfig, SetEncoderConfig
 from sckitflow.core.nn.fields._velocity import NeuralVelocityConfig
 from sckitflow.data._datamodule import FlowDataModule
 from sckitflow.data._group_encoders import OneHotEncoderConfig
 from sckitflow.data._manager import DataManagerConfig
-from sckitflow.training import predict_adata
+from sckitflow.training import encode_conditions, predict_adata
 
 from .conftest import CELL_LINES
 
@@ -136,3 +138,48 @@ def test_predict_needs_an_inference_method(adata_small: AnnData):
     model = SPEC.model_copy(update={"inference": None}).build(_split(adata_small))
     with pytest.raises(ValueError, match="no inference method"):
         predict_adata(model.manager, model.dims, model.inference_method, adata_small)
+
+
+ENCODED = SPEC.model_copy(
+    update={
+        "module": NeuralVelocityConfig(
+            condition_encoder=SetEncoderConfig(
+                output_dim=6,
+                categorical_input_layers={
+                    "drug": MLPEncoderConfig(mlp=MLPConfig(), output_dim=4),
+                    "cell_line": MLPEncoderConfig(mlp=MLPConfig(), output_dim=4),
+                },
+            )
+        )
+    }
+)
+
+
+def test_encode_conditions_embeds_every_group_once(adata_small: AnnData):
+    adata = _split(adata_small)
+    model = ENCODED.build(adata)
+    embedded = encode_conditions(model.manager, model.module, adata)
+
+    assert embedded.n_vars == 6 and list(embedded.obs.columns) == ["cell_line", "drug"]
+    groups = adata.obs[["cell_line", "drug"]].drop_duplicates()
+    assert set(map(tuple, embedded.obs.to_numpy())) == set(map(tuple, groups.to_numpy()))  # controls too
+    assert len(np.unique(embedded.X.round(6), axis=0)) == len(groups)  # each condition its own embedding
+
+
+def test_encode_conditions_needs_no_cells_and_leaves_the_mode_alone(adata_small: AnnData):
+    adata = _split(adata_small)
+    model = ENCODED.build(adata)
+    named = AnnData(obs=pd.DataFrame({"cell_line": ["Jurkat"], "drug": ["paclitaxel"]}, index=["0"]), uns=adata.uns)
+    model.module.train()
+    row = encode_conditions(model.manager, model.module, named)
+    assert model.module.training
+    full = encode_conditions(model.manager, model.module, adata)
+    (match,) = np.flatnonzero((full.obs["cell_line"] == "Jurkat") & (full.obs["drug"] == "paclitaxel"))
+    np.testing.assert_allclose(row.X[0], full.X[match])
+
+
+def test_encode_conditions_needs_a_condition_encoder(adata_small: AnnData):
+    adata = _split(adata_small)
+    model = SPEC.build(adata)
+    with pytest.raises(ValueError, match="condition encoder"):
+        encode_conditions(model.manager, model.module, adata)

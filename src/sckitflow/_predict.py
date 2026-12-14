@@ -18,14 +18,14 @@ from anndata import AnnData
 from tqdm import tqdm
 
 from sckitflow._random import PREDICT, generators
-from sckitflow.core._data_utils import subscript_step_data
+from sckitflow.core._data_utils import get_tensor_dict_from_data, subscript_step_data
 from sckitflow.core._types import PredictionData, StepData, concatenate_predictions
 from sckitflow.core.methods._base import SupportsInference
 from sckitflow.data._dims import DataDimensions
 from sckitflow.data._manager import DataManager
 from sckitflow.data._utils import AnnDataLike
 
-__all__ = ["prediction_record", "predictions_to_adata", "predict_adata"]
+__all__ = ["prediction_record", "predictions_to_adata", "predict_adata", "encode_conditions"]
 
 SAMPLE_COL = "sample_idx"
 SOURCE_COL = "source_obs_name"
@@ -328,3 +328,50 @@ def predict_adata(
         return_raw=return_raw,
         aggregate=aggregate,
     )
+
+
+def encode_conditions(manager: DataManager, module: torch.nn.Module, adata: AnnDataLike) -> AnnData:
+    """The condition encoder's embedding of every group in ``adata``, CellFlow's ``get_condition_embedding``.
+
+    One row per group the eval loader walks, controls included, encoded in eval mode without gradients; ``obs``
+    holds the group's ``group_by`` values. ``adata`` needs only those ``obs`` columns and the ``uns`` tables, so
+    a condition no cell was measured under is embedded from a row naming it. For a model, pass
+    ``model.manager, model.module``.
+
+    :raises ValueError: If the schema has continuous conditions, which vary per observation and so are no part of
+        a condition, or the module has no condition encoder.
+    """
+    if manager.condition_data_schema.has_continuous_covariates:
+        raise ValueError(
+            "The schema has continuous conditions, which vary per observation; a condition is its groups "
+            "and categorical conditions."
+        )
+    param = next(module.parameters())
+    loader = manager.get_eval_loader(
+        adata,
+        max_per_group=1,
+        require_target_state=False,
+        control_values_dict={},
+        dtype=param.dtype,
+        device=str(param.device),
+    )
+    leaves, rows = [], []
+    was_training = module.training
+    module.eval()
+    try:
+        with torch.no_grad():
+            for step_data, leaf in loader:
+                z = module.encode_condition(
+                    {
+                        **get_tensor_dict_from_data(step_data["target_condition_data"]),
+                        **get_tensor_dict_from_data(step_data["target_group_data"]),
+                    }
+                )
+                if z is None:
+                    raise ValueError(f"{type(module).__name__} has no condition encoder to embed conditions with.")
+                leaves.append(leaf)
+                rows.append(z[0].cpu().numpy())
+    finally:
+        module.train(was_training)
+    obs = pd.DataFrame(leaves, columns=list(loader.group_cols), index=pd.RangeIndex(len(leaves)).astype(str))
+    return AnnData(np.stack(rows), obs=obs)

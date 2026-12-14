@@ -96,7 +96,7 @@ class SeedAttentionPooling(BasePoolingLayer, _AttentionPooling):
     :param dropout_rate: Dropout on the attention weights while training.
     """
 
-    # ponytail: no `transformer_block` / `layer_norm` (off by default in CellFlow); add when a model needs them.
+    # no `transformer_block` / `layer_norm` (off by default in CellFlow); add them when a model needs them.
     def __init__(
         self, input_dim: int, num_heads: int = 8, v_dim: int = 64, seed_dim: int = 64, dropout_rate: float = 0.0
     ) -> None:

@@ -5,6 +5,7 @@ from sklearn.metrics import pairwise_distances
 
 pytest.importorskip("torchmetrics")
 
+from sckitflow.core import metrics as M
 from sckitflow.core.metrics._metrics import EnergyDistance, MaximumMeanDiscrepancy
 
 
@@ -113,3 +114,41 @@ def test_mean_aggregated_r_squared_is_cellflows_r_squared():
         metric.update(torch.tensor(pred, dtype=torch.float32), torch.tensor(target, dtype=torch.float32))
     expected = np.mean([r2_score(target.mean(0), pred.mean(0)) for pred, target in groups])
     np.testing.assert_allclose(float(metric.compute()), expected, rtol=1e-4)
+
+
+# ---- population scores ported from CITESeq-Imputation, CellFlow and cf-train ----
+
+
+def _clouds():
+    rng = np.random.default_rng(0)
+    return rng.normal(size=(200, 4)), rng.normal(size=(200, 4)), rng.normal(4, 1, size=(200, 4))
+
+
+@pytest.mark.parametrize(("score", "same", "apart"), [(M.c2st, 0.5, 1.0), (M.ilisi, 1.0, 0.0), (M.kbet, 1.0, 0.0)])
+def test_mixing_scores_tell_same_from_apart(score, same, apart):
+    x, y, z = _clouds()
+    assert abs(score(x, y) - same) < 0.15
+    assert abs(score(x, z) - apart) < 0.05
+
+
+def test_sinkhorn_divergence_grows_with_the_shift():
+    x, y, z = _clouds()
+    assert 0 <= M.sinkhorn_divergence(x, y) < M.sinkhorn_divergence(x, z)
+
+
+def test_source_dependence():
+    x, y, _ = _clouds()
+    assert M.source_dependence(2 * x + 0.1 * y, x) > 0.9
+    assert abs(M.source_dependence(y, x)) < 0.1
+
+
+def test_pseudobulk_metrics_by_hand():
+    delta, w = np.array([1.0, -1.0, 0.0]), np.array([0.5, 0.25, 0.25])
+    assert M.wmse(delta, np.zeros(3), w) == pytest.approx(0.75)
+    assert M.weighted_r2(delta, delta, w) == 1.0
+    # weighted mean 0.25, weighted variance 0.6875; zero prediction: 1 - 0.75 / 0.6875
+    assert M.weighted_r2(delta, np.zeros(3), w) == pytest.approx(1 - 0.75 / 0.6875)
+    assert np.isnan(M.weighted_r2(np.ones(3), np.zeros(3), w))  # no effect: undefined
+    deltas = np.array([[1.0, 0.0], [-1.0, 2.0]])
+    assert M.variance_recovery(deltas, deltas / 2) == pytest.approx(0.25)
+    assert M.variance_recovery(deltas, np.zeros_like(deltas)) == 0.0

@@ -4,7 +4,20 @@ from sckitflow.core.metrics._metrics import (
     EnergyDistance,
     MaximumMeanDiscrepancy,
     MeanAggregatedRSquared,
+    energy_distance,
+    maximum_mean_discrepancy,
+    r_squared,
     rbf_kernel_torch,
+)
+from sckitflow.core.metrics._populations import (
+    c2st,
+    ilisi,
+    kbet,
+    sinkhorn_divergence,
+    source_dependence,
+    variance_recovery,
+    weighted_r2,
+    wmse,
 )
 
 METRICS_REGISTRY = {
@@ -14,4 +27,21 @@ METRICS_REGISTRY = {
     "r_squared": MeanAggregatedRSquared,
 }
 
-__all__ = ["EnergyDistance", "MaximumMeanDiscrepancy", "MeanAggregatedRSquared", "rbf_kernel_torch", "METRICS_REGISTRY"]
+__all__ = [
+    "EnergyDistance",
+    "MaximumMeanDiscrepancy",
+    "MeanAggregatedRSquared",
+    "METRICS_REGISTRY",
+    "c2st",
+    "energy_distance",
+    "ilisi",
+    "kbet",
+    "maximum_mean_discrepancy",
+    "r_squared",
+    "rbf_kernel_torch",
+    "sinkhorn_divergence",
+    "source_dependence",
+    "variance_recovery",
+    "weighted_r2",
+    "wmse",
+]

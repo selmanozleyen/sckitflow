@@ -428,3 +428,60 @@ def test_predict_adata_names_source_cells(dims, batch_size):
     controls = {"c1": ["0", "1"], "c2": ["20", "21"]}
     for (cell_line, _), obs in pred.obs.groupby(["cell_line", "drug"], observed=True):
         assert list(obs["source_obs_name"]) == [controls[cell_line][i % 2] for i in range(5)]
+
+
+# ---- the validation record and ValidationScores ----
+def _scored_fit(dims, callback, **trainer_kwargs):
+    module = _module()
+    plan = TrainingPlan(
+        CFMTraining(module, dims=dims),
+        torch.optim.SGD(module.parameters(), lr=0.1),
+        inference_method=_inference(module, dims),
+        val_names=("val1", "val2"),
+    )
+    dmod = _datamodule(_adata(), **GROUPS, split_by="split", control_values_dict={"drug": "control"})
+    kwargs = {"max_steps": 2, "val_check_interval": 2, "check_val_every_n_epoch": None, "num_sanity_val_steps": 0}
+    trainer = _trainer(callbacks=[callback], **kwargs | trainer_kwargs)
+    trainer.fit(plan, datamodule=dmod)
+    return trainer, plan, dmod
+
+
+def test_validation_step_returns_the_batch_row_aligned(dims):
+    inference = _noise_inference(dims, n_samples=3)
+    plan = TrainingPlan(CFMTraining(inference.module, dims=dims), inference_method=inference)
+    dmod = _datamodule(_adata(), **GROUPS, split_by="split", control_values_dict={"drug": "control"})
+    dmod.setup("fit")
+    batch = next(iter(dmod.val_dataloader()[0]))
+    out = plan.validation_step(batch, 0)
+
+    n = len(batch["target_state"])
+    assert out["val_name"] == plan._val_names[0]
+    assert out["group"] == batch["group"] and batch["group"][1] == "b"  # (cell_line, drug); val1 is drug `b`
+    assert out["pred"].shape == (3 * n, 2) and out["target"].shape == (n, 2)
+    torch.testing.assert_close(out["source"], batch["source_state"].repeat(3, 1))  # sample-major, as `pred`
+
+
+def test_validation_scores_log_every_registered_score(dims):
+    from sckitflow.training import SCORES_REGISTRY, ValidationScores
+
+    trainer, *_ = _scored_fit(dims, ValidationScores(list(SCORES_REGISTRY), max_cells=64))
+    logged = trainer.callback_metrics
+    assert {f"{val}/{name}" for val in ("val1", "val2") for name in SCORES_REGISTRY} <= set(logged)
+    assert torch.isfinite(logged["val1/e-dist-sq"]) and 0 <= logged["val1/c2st"] <= 1
+
+
+def test_validation_scores_every_and_on_validate(dims):
+    from sckitflow.training import ValidationScores
+
+    seen = []
+
+    def spy(groups):
+        seen.append(sorted(g.group for g in groups))
+        return 0.0
+
+    callback = ValidationScores({"spy": spy}, every=2)
+    trainer, plan, dmod = _scored_fit(dims, callback, max_steps=8)  # four validations, two of them scored
+    assert len(seen) == 2 * 2  # two validation sets each
+    trainer.validate(plan, datamodule=dmod)  # e.g. the best checkpoint's: always scored
+    assert len(seen) == 3 * 2
+    assert seen[0] == [("c1", "b"), ("c2", "b")]  # every group of val1 the pass sampled

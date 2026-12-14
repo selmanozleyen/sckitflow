@@ -5,6 +5,9 @@ from torchmetrics import Metric
 
 __all__ = [
     "rbf_kernel_torch",
+    "energy_distance",
+    "maximum_mean_discrepancy",
+    "r_squared",
     "EnergyDistance",
     "MaximumMeanDiscrepancy",
     "MeanAggregatedRSquared",
@@ -21,6 +24,44 @@ def _subsample(x: torch.Tensor, max_samples: int | None) -> torch.Tensor:
 
 def rbf_kernel_torch(x1: torch.Tensor, x2: torch.Tensor, gamma: float = 1.0):
     return torch.exp(-gamma * torch.cdist(x1, x2) ** 2)
+
+
+_GAMMAS = (2, 1, 0.5, 0.1, 0.01, 0.005)
+
+
+def energy_distance(pred: torch.Tensor, target: torch.Tensor, *, squared: bool = False) -> torch.Tensor:
+    """Energy distance between two point clouds.
+
+    With ``squared``, on squared Euclidean distances: the E-distance of scPerturb and CellFlow
+    (``cellflow.metrics.compute_e_distance``).
+    """
+    power = 2 if squared else 1
+    sigma_pred = torch.cdist(pred, pred).pow(power).mean()
+    sigma_target = torch.cdist(target, target).pow(power).mean()
+    return 2.0 * torch.cdist(pred, target).pow(power).mean() - sigma_pred - sigma_target
+
+
+def maximum_mean_discrepancy(
+    pred: torch.Tensor, target: torch.Tensor, gammas: tuple[float, ...] = _GAMMAS
+) -> torch.Tensor:
+    """MMD with RBF kernels, averaged over ``gammas`` (NaN ones left out)."""
+    mmds = [
+        rbf_kernel_torch(pred, pred, g).mean()
+        + rbf_kernel_torch(target, target, g).mean()
+        - 2 * rbf_kernel_torch(pred, target, g).mean()
+        for g in gammas
+    ]
+    return torch.nanmean(torch.stack(mmds))
+
+
+def r_squared(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """R² of the predicted mean profile against the target's, across features.
+
+    The target is the truth: CellFlow's ``compute_r_squared``, ``r2_score(target.mean(0), pred.mean(0))``.
+    """
+    pred_mean, target_mean = pred.mean(dim=0), target.mean(dim=0)
+    ss_res = (target_mean - pred_mean).pow(2).sum()
+    return 1.0 - ss_res / (target_mean - target_mean.mean()).pow(2).sum().clamp_min(1e-12)
 
 
 class EnergyDistance(Metric):
@@ -43,11 +84,7 @@ class EnergyDistance(Metric):
 
     def update(self, pred: torch.Tensor, target: torch.Tensor):
         pred, target = _subsample(pred, self.max_samples), _subsample(target, self.max_samples)
-        power = 2 if self.squared else 1
-        sigma_pred = torch.cdist(pred, pred).pow(power).mean()
-        sigma_target = torch.cdist(target, target).pow(power).mean()
-        delta = torch.cdist(pred, target).pow(power).mean()
-        self.energy_distance_raw += 2.0 * delta - sigma_pred - sigma_target
+        self.energy_distance_raw += energy_distance(pred, target, squared=self.squared)
         self.total += 1
 
     def compute(self) -> Any:
@@ -63,23 +100,14 @@ class MaximumMeanDiscrepancy(Metric):
     def __init__(self, gammas: list[float] = None, dist_sync_on_step=False, max_samples: int | None = None):
         super().__init__(dist_sync_on_step=dist_sync_on_step)
         self.max_samples = max_samples
-        if gammas is None:
-            self.gammas = [2, 1, 0.5, 0.1, 0.01, 0.005]
-        else:
-            self.gammas = gammas
+        self.gammas = _GAMMAS if gammas is None else tuple(gammas)
 
         self.add_state("mmd_raw", default=torch.tensor(0.0, dtype=torch.float32), dist_reduce_fx="sum")
         self.add_state("total", default=torch.tensor(0.0, dtype=torch.float32), dist_reduce_fx="sum")
 
     def update(self, pred: torch.Tensor, target: torch.Tensor):
         pred, target = _subsample(pred, self.max_samples), _subsample(target, self.max_samples)
-        mmds = []
-        for gamma in self.gammas:
-            xx = rbf_kernel_torch(pred, pred, gamma=gamma).mean()
-            xy = rbf_kernel_torch(pred, target, gamma=gamma).mean()
-            yy = rbf_kernel_torch(target, target, gamma=gamma).mean()
-            mmds.append(xx + yy - 2 * xy)
-        self.mmd_raw += torch.nanmean(torch.tensor(mmds))
+        self.mmd_raw += maximum_mean_discrepancy(pred, target, self.gammas).to(self.mmd_raw)
         self.total += 1
 
     def compute(self) -> Any:
@@ -100,10 +128,7 @@ class MeanAggregatedRSquared(Metric):
         self.add_state("total", default=torch.tensor(0.0, dtype=torch.float32), dist_reduce_fx="sum")
 
     def update(self, pred: torch.Tensor, target: torch.Tensor):
-        pred_mean, target_mean = pred.mean(dim=0), target.mean(dim=0)
-        ss_res = (target_mean - pred_mean).pow(2).sum()
-        ss_tot = (target_mean - target_mean.mean()).pow(2).sum().clamp_min(1e-12)
-        self.r2_sum += 1.0 - ss_res / ss_tot
+        self.r2_sum += r_squared(pred, target)
         self.total += 1
 
     def compute(self) -> Any:

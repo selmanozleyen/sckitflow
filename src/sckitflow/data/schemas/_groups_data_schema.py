@@ -74,7 +74,7 @@ class GroupsDataSchema(StrictDataSchema):
         :param obs: Rows carrying the group columns, e.g. one group's values.
         :param uns: The ``.uns`` the representation tables are read from.
         """
-        if not self.encoded_groups:
+        if len(self.encoded_groups) == 0:
             return None
         covs_df_dict: pd.DataFrame = obs.loc[:, list(self.encoded_groups)]
         repr_dict: dict[str, MappedArray] = {col: uns[rep] for col, rep in self._groups_reps.items()}

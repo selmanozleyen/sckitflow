@@ -98,8 +98,15 @@ def test_match_only_group_matches_controls_without_entering_the_condition(adata:
     pl.Trainer(max_steps=2, accelerator="cpu", logger=False, enable_checkpointing=False, enable_progress_bar=False).fit(
         plan, datamodule=datamodule
     )
-    pred = predict_adata(datamodule, model.inference_method, adata[~adata.obs["is_control"]].copy(), max_per_group=4)
-    assert set(pred.obs["cell_line"]) == set(adata.obs.loc[~adata.obs["is_control"], "cell_line"])
+    perturbed = adata[~adata.obs["is_control"]].copy()
+    pred = predict_adata(model.manager, model.dims, model.inference_method, perturbed, max_per_group=4)
+    assert set(pred.obs["cell_line"]) == set(perturbed.obs["cell_line"])
+
+    tagged = adata.copy()  # each cell's cell line in its first state feature, so a source says where it came from
+    ids = {line: i for i, line in enumerate(sorted(tagged.obs["cell_line"].unique()))}
+    tagged.obsm["X_pca"][:, 0] = tagged.obs["cell_line"].map(ids).to_numpy(dtype=float)
+    for step_data, leaf in model.manager.get_eval_loader(tagged):
+        assert set(step_data["source_state"][:, 0].round().tolist()) == {ids[leaf[0]]}
 
 
 def test_match_only_group_must_be_a_group():

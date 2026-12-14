@@ -35,7 +35,7 @@ __all__ = ["DataManagerConfig", "LoaderKwargs", "DataManager"]
 # schema never declared (see `DataManager._resolve_split`).
 _DEFAULT_SPLIT_KEY = "split"
 
-# ponytail: the derived `.obs` column carrying the pair id behind `matched_keys` -- a shim. annbatch matches a
+# The derived `.obs` column carrying the pair id behind `matched_keys` -- a shim. annbatch matches a
 # linked stream to the primary by value equality on a shared column, so an explicit {source: target} mapping
 # is only expressible once both members of a pair carry one shared value. It is written to a *shallow copy*
 # of the caller's AnnData (`with_derived_obs`), never their object. Delete this and `_pair_*` once annbatch

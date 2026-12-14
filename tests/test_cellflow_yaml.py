@@ -114,3 +114,18 @@ def test_match_only_group_must_be_a_group():
     spec["data"]["match_only_groups"] = ["tissue"]
     with pytest.raises(ValueError, match="tissue"):
         ModelConfig.from_spec(spec).data.build()
+
+
+def test_only_the_encoded_groups_enter_the_condition(adata: AnnData):
+    """With an encoded and a match-only group, only the encoded one has a representation and an input."""
+    adata = adata.copy()
+    adata.obs["batch"] = np.where(np.arange(adata.n_obs) % 2, "b0", "b1")
+    spec = yaml.safe_load(CELLFLOW.read_text())
+    spec["data"]["groups"] = ["cell_line", "batch"]
+    spec["data"]["match_only_groups"] = ["batch"]
+    model = ModelConfig.from_spec(spec).build(adata)
+    assert model.dims.groups_reps_dims == {"cell_line": 4}
+    step_data, leaf = next(iter(model.manager.get_eval_loader(adata)))
+    assert leaf[:2] in {tuple(row) for row in adata.obs[["cell_line", "batch"]].to_numpy()}
+    assert "cell_line" in step_data["target_group_data"]
+    assert "batch" not in step_data["target_group_data"]

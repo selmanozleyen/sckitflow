@@ -1,6 +1,7 @@
 """Tests for :class:`NeuralVelocity` built from :class:`NeuralVelocityConfig`."""
 
 import pandas as pd
+import pytest
 import torch
 
 from sckitflow.core.nn import MLPConfig, MLPEncoderConfig, NeuralVelocityConfig, SetEncoderConfig
@@ -55,3 +56,27 @@ def test_encode_condition_is_the_condition_encoder_alone():
     assert z.shape == (2, 6)
     torch.testing.assert_close(z, module._field["condition_encoder"](cond))
     assert NeuralVelocityConfig().build(_dims()).encode_condition(cond) is None
+
+
+def _conditioned(p: float) -> NeuralVelocityConfig:
+    encoder = SetEncoderConfig(
+        output_dim=16,
+        categorical_input_layers={"drug": MLPEncoderConfig(mlp=MLPConfig(), output_dim=4)},
+    )
+    return NeuralVelocityConfig(condition_encoder=encoder, condition_dropout_p=p)
+
+
+def test_condition_dropout_acts_in_training_only_and_adds_no_weights():
+    torch.manual_seed(0)
+    dims = _dims(condition_reps_dims={"drug": 3})
+    dropped, plain = _conditioned(0.5).build(dims), _conditioned(0.0).build(dims)
+    plain.load_state_dict(dropped.state_dict())  # a model saved either way loads into the other
+    t, x, cond = torch.rand(8), torch.randn(8, 5), {"drug": torch.randn(1, 2, 3)}
+    assert not torch.allclose(dropped(t, x, condition_dict=cond), dropped(t, x, condition_dict=cond))
+    dropped.eval()
+    torch.testing.assert_close(dropped(t, x, condition_dict=cond), plain.eval()(t, x, condition_dict=cond))
+
+
+def test_condition_dropout_needs_a_condition_encoder():
+    with pytest.raises(ValueError, match="condition_encoder"):
+        NeuralVelocityConfig(condition_dropout_p=0.5)

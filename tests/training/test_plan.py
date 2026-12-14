@@ -430,13 +430,13 @@ def test_predict_adata_names_source_cells(dims, batch_size):
         assert list(obs["source_obs_name"]) == [controls[cell_line][i % 2] for i in range(5)]
 
 
-# ---- the validation record and ValidationScores ----
-def _scored_fit(dims, callback, **trainer_kwargs):
-    module = _module()
+def _scored_fit(dims, callback, *, inference=None, metrics=None, **trainer_kwargs):
+    inference = inference or _inference(_module(), dims)
     plan = TrainingPlan(
-        CFMTraining(module, dims=dims),
-        torch.optim.SGD(module.parameters(), lr=0.1),
-        inference_method=_inference(module, dims),
+        CFMTraining(inference.module, dims=dims),
+        torch.optim.SGD(inference.module.parameters(), lr=0.1),
+        inference_method=inference,
+        metrics=metrics,
         val_names=("val1", "val2"),
     )
     dmod = _datamodule(_adata(), **GROUPS, split_by="split", control_values_dict={"drug": "control"})
@@ -446,12 +446,18 @@ def _scored_fit(dims, callback, **trainer_kwargs):
     return trainer, plan, dmod
 
 
-def test_validation_step_returns_the_batch_row_aligned(dims):
-    inference = _noise_inference(dims, n_samples=3)
-    plan = TrainingPlan(CFMTraining(inference.module, dims=dims), inference_method=inference)
+def _val_batch(plan_kwargs=None):
+    """A plan whose inference draws three samples per cell, and a batch of its first validation set."""
+    inference = _noise_inference(_dims(), n_samples=3)
+    plan = TrainingPlan(CFMTraining(inference.module, dims=_dims()), inference_method=inference, **(plan_kwargs or {}))
     dmod = _datamodule(_adata(), **GROUPS, split_by="split", control_values_dict={"drug": "control"})
     dmod.setup("fit")
-    batch = next(iter(dmod.val_dataloader()[0]))
+    return plan, next(iter(dmod.val_dataloader()[0]))
+
+
+def test_validation_step_returns_the_batch_row_aligned():
+    plan, batch = _val_batch()
+    plan.validation_outputs = True
     out = plan.validation_step(batch, 0)
 
     n = len(batch["target_state"])
@@ -459,6 +465,26 @@ def test_validation_step_returns_the_batch_row_aligned(dims):
     assert out["group"] == batch["group"] and batch["group"][1] == "b"  # (cell_line, drug); val1 is drug `b`
     assert out["pred"].shape == (3 * n, 2) and out["target"].shape == (n, 2)
     torch.testing.assert_close(out["source"], batch["source_state"].repeat(3, 1))  # sample-major, as `pred`
+
+
+def test_validation_step_predicts_only_for_metrics_or_scores():
+    plan, batch = _val_batch()
+    assert plan.validation_step(batch, 0) is None  # an inference method kept only to predict: no ODE solve
+
+
+def test_validation_step_refuses_rows_that_are_no_whole_number_of_samples():
+    plan, batch = _val_batch({"pred_transform": lambda x: x[1:]})
+    plan.validation_outputs = True
+    with pytest.raises(ValueError, match="no whole number of samples"):
+        plan.validation_step(batch, 0)
+
+
+def test_plan_builds_metric_configs():
+    from sckitflow.core.metrics import EnergyDistance, EnergyDistanceConfig
+
+    plan, _ = _val_batch({"metrics": {"e": EnergyDistanceConfig(squared=True)}, "val_names": ("a", "b")})
+    assert isinstance(plan.metrics["a"]["e"], EnergyDistance) and plan.metrics["a"]["e"].squared
+    assert plan.metrics["a"]["e"] is not plan.metrics["b"]["e"]
 
 
 def test_validation_scores_log_every_registered_score(dims):
@@ -470,43 +496,50 @@ def test_validation_scores_log_every_registered_score(dims):
     assert torch.isfinite(logged["val1/e-dist-sq"]) and 0 <= logged["val1/c2st"] <= 1
 
 
-def test_validation_scores_every_and_on_validate(dims):
+def test_validation_scores_one_name():
+    from sckitflow.training import ValidationScores
+
+    assert list(ValidationScores("c2st").scores) == ["c2st"]
+
+
+def test_validation_scores_every_validation_and_on_validate(dims):
     from sckitflow.training import ValidationScores
 
     seen = []
 
     def spy(groups):
         seen.append(sorted(g.group for g in groups))
-        return 0.0
+        return float(len(seen))
 
-    callback = ValidationScores({"spy": spy}, every=2)
-    trainer, plan, dmod = _scored_fit(dims, callback, max_steps=8)  # four validations, two of them scored
-    assert len(seen) == 2 * 2  # two validation sets each
-    trainer.validate(plan, datamodule=dmod)  # e.g. the best checkpoint's: always scored
-    assert len(seen) == 3 * 2
+    callback = ValidationScores({"spy": spy})
+    trainer, plan, dmod = _scored_fit(dims, callback, max_steps=8)  # four validations
+    assert len(seen) == 4 * 2  # two validation sets each
+    assert callback.state_dict() == {"validations": 4}
+    trainer.validate(plan, datamodule=dmod)  # e.g. the best checkpoint's
+    assert len(seen) == 5 * 2 and callback.validations == 4  # `validate` is not counted
     assert seen[0] == [("c1", "b"), ("c2", "b")]  # every group of val1 the pass sampled
 
 
 def test_validation_scores_keep_max_cells_with_every_sample(dims):
     from sckitflow.training import ValidationScores
 
-    inference = _noise_inference(dims, n_samples=3)
-    plan = TrainingPlan(CFMTraining(inference.module, dims=dims), inference_method=inference)
-    dmod = _datamodule(_adata(), **GROUPS, split_by="split", control_values_dict={"drug": "control"})
-    dmod.setup("fit")
-    batch = next(iter(dmod.val_dataloader()[0]))
-    out = plan.validation_step(batch, 0)
-    callback = ValidationScores(max_cells=2)
-    trainer = _trainer()
-    callback.on_validation_epoch_start(trainer, plan)
-    callback.on_validation_batch_end(trainer, plan, out, batch, 0)
-    callback.on_validation_batch_end(trainer, plan, out, batch, 1)  # full: keeps nothing more
-    kept = callback._kept[out["val_name"]][out["group"]]
-    n = len(out["target"])
-    (pred,), (source,) = kept["pred"], kept["source"]
-    np.testing.assert_array_equal(pred, out["pred"].reshape(3, n, 2)[:, :2].reshape(-1, 2).numpy())  # cells 0, 1
-    np.testing.assert_array_equal(source, out["source"].reshape(3, n, 2)[:, :2].reshape(-1, 2).numpy())
-    assert [len(t) for t in kept["target"]] == [2]
+    kept = []
+    callback = ValidationScores({"spy": lambda groups: kept.extend(groups) or 0.0}, max_cells=2)
+    _scored_fit(dims, callback, inference=_noise_inference(dims, n_samples=3))
+
+    assert kept and all(len(g.target) == 2 and len(g.pred) == 3 * 2 for g in kept)
+    for g in kept:  # every sample of the same two cells: each sample's block holds the same sources
+        source = g.source.reshape(3, 2, -1)
+        np.testing.assert_array_equal(source[0], source[1])
+        np.testing.assert_array_equal(source[0], source[2])
+
+
+def test_validation_scores_refuse_a_name_a_plan_metric_has(dims):
+    from sckitflow.core.metrics import MeanAggregatedRSquared
+    from sckitflow.training import ValidationScores
+
+    with pytest.raises(ValueError, match="name both a plan metric and a score"):
+        _scored_fit(dims, ValidationScores(["r_squared"]), metrics={"r_squared": MeanAggregatedRSquared()})
 
 
 def test_validation_scores_score_can_be_overridden(dims):

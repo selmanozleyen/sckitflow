@@ -17,6 +17,7 @@ from sckitflow._predict import prediction_record
 from sckitflow._random import PREDICT, TRAIN, VALIDATE, generators
 from sckitflow.core._types import StepData
 from sckitflow.core.methods._base import SupportsInference, SupportsTraining
+from sckitflow.core.metrics import MetricConfig
 
 __all__ = ["TrainingPlan", "ValidationOutput"]
 
@@ -58,12 +59,12 @@ class TrainingPlan(pl.LightningModule):
     :param lr_scheduler_interval: ``"step"`` or ``"epoch"``; how often Lightning
         steps the scheduler.
     :param inference_method: The method used for validation. When `None`,
-        validation produces nothing; otherwise every validation batch is
-        predicted and returned as a :class:`ValidationOutput`, for callbacks
-        such as :class:`~sckitflow.training.ValidationScores`.
-    :param metrics: ``{name: torchmetrics.Metric}`` scored on every validation
-        batch, with one copy per validation set. Registered as submodules, so
-        Lightning moves them.
+        validation produces nothing. Otherwise, with metrics or a
+        :class:`~sckitflow.training.ValidationScores` callback, every validation
+        batch is predicted and returned as a :class:`ValidationOutput`.
+    :param metrics: ``{name: torchmetrics.Metric}``, or ``{name: MetricConfig}``
+        to build, scored on every validation batch, with one copy per
+        validation set. Registered as submodules, so Lightning moves them.
     :param val_names: Names of the validation sets, positionally matching the
         ``val_dataloaders`` handed to ``lightning.Trainer``. Lightning
         identifies those by index; metrics are logged under a name.
@@ -83,7 +84,7 @@ class TrainingPlan(pl.LightningModule):
         lr_scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
         lr_scheduler_interval: str = "step",
         inference_method: SupportsInference | None = None,
-        metrics: Mapping[str, torch.nn.Module] | None = None,
+        metrics: Mapping[str, torch.nn.Module | MetricConfig] | None = None,
         val_names: Sequence[str] = ("val",),
         pred_transform: Callable[[Any], Any] | None = None,
         target_transform: Callable[[Any], Any] | None = None,
@@ -103,12 +104,18 @@ class TrainingPlan(pl.LightningModule):
         # one copy per validation set, so sets are scored apart; `ModuleDict` so they ride along to the accelerator
         self.metrics = (
             torch.nn.ModuleDict(
-                {val: torch.nn.ModuleDict({k: copy.deepcopy(m) for k, m in metrics.items()}) for val in self._val_names}
+                {
+                    val: torch.nn.ModuleDict(
+                        {k: m.build() if isinstance(m, MetricConfig) else copy.deepcopy(m) for k, m in metrics.items()}
+                    )
+                    for val in self._val_names
+                }
             )
             if metrics
             else None
         )
         self._scored: set[str] = set()  # validation sets that saw a batch this epoch
+        self.validation_outputs = False  # set by `ValidationScores`
 
         self._optimizer = optimizer
         self._lr_scheduler = lr_scheduler
@@ -143,8 +150,11 @@ class TrainingPlan(pl.LightningModule):
         self._fallbacks, self._matched = 0, 0
 
     def validation_step(self, batch: StepData, batch_idx: int, dataloader_idx: int = 0) -> ValidationOutput | None:
-        """Predicts one validation batch, updates the metrics, and returns the batch for callbacks."""
-        if self.inference_method is None:
+        """Predicts one validation batch, updates the metrics, and returns the batch for callbacks.
+
+        Predicts only with metrics, or when :attr:`validation_outputs` is set, as :class:`ValidationScores` does.
+        """
+        if self.inference_method is None or (self.metrics is None and not self.validation_outputs):
             return None
 
         generator = generators(self.seed, VALIDATE, dataloader_idx, batch_idx, device=self.device)
@@ -166,7 +176,11 @@ class TrainingPlan(pl.LightningModule):
             self._scored.add(val_name)
 
         def per_sample(x: torch.Tensor | None) -> torch.Tensor | None:  # samples are stacked sample-major
-            return None if x is None else x.repeat(len(preds) // len(x), *(1,) * (x.dim() - 1))
+            if x is None:
+                return None
+            if len(preds) % len(x) != 0:
+                raise ValueError(f"{len(preds)} prediction rows are no whole number of samples of {len(x)} cells.")
+            return x.repeat(len(preds) // len(x), *(1,) * (x.dim() - 1))
 
         return ValidationOutput(
             val_name=val_name,

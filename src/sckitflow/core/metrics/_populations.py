@@ -44,8 +44,10 @@ def c2st(x: np.ndarray, y: np.ndarray, *, cv: int = 5, seed: int = 0) -> float:
     """Classifier two-sample test of ``x`` against ``y``.
 
     The cross-validated accuracy of a logistic regression telling their rows apart, as many of each. 0.5:
-    linearly indistinguishable, 1: apart.
+    linearly indistinguishable, 1: apart. NaN with fewer than ``cv`` rows on a side.
     """
+    if min(len(x), len(y)) < cv:
+        return float("nan")
     X, labels = _balanced(x, y, seed)
     model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
     return float(cross_val_score(model, X, labels, cv=StratifiedKFold(cv, shuffle=True, random_state=seed)).mean())
@@ -54,11 +56,12 @@ def c2st(x: np.ndarray, y: np.ndarray, *, cv: int = 5, seed: int = 0) -> float:
 def _inverse_simpson(X: np.ndarray, batches: np.ndarray, k: int) -> np.ndarray:
     """Per row inverse Simpson index of ``batches`` among its ``k`` nearest neighbours.
 
-    Gaussian weighted to perplexity ``k // 3``: scib-metrics' ``lisi_knn``, NaN where the weights vanish
-    instead of -1.
+    Gaussian weighted to perplexity a third of the neighbours found: scib-metrics' ``lisi_knn``, NaN where the
+    weights vanish instead of -1.
     """
     d, idx = NearestNeighbors(n_neighbors=min(k, len(X) - 1)).fit(X).kneighbors()  # without X, no self edges
-    beta, lo, hi, target = np.ones(len(d)), np.full(len(d), -np.inf), np.full(len(d), np.inf), np.log(k // 3)
+    beta, lo, hi = np.ones(len(d)), np.full(len(d), -np.inf), np.full(len(d), np.inf)
+    target = np.log(d.shape[1] // 3)
     for tries in range(51):  # a binary search on beta per row, as theirs: at most 50 steps, tolerance 1e-5
         P = np.exp(-d * beta[:, None])
         total = P.sum(1)
@@ -83,17 +86,24 @@ def ilisi(x: np.ndarray, y: np.ndarray, *, k: int = 90, seed: int = 0) -> float:
     The median per row inverse Simpson index of ``x`` vs ``y`` among ``k`` neighbours, minus 1. 1: perfectly
     mixed, 0: apart.
     """
+    if k < 3:
+        raise ValueError(f"k must be at least 3, for a perplexity of k // 3; got {k}.")
     X, batches = _balanced(x, y, seed)
     return float(np.nanmedian(_inverse_simpson(X, batches, k)) - 1)
 
 
-def kbet(x: np.ndarray, y: np.ndarray, *, k: int = 50, alpha: float = 0.05, seed: int = 0) -> float:
-    """The kBET acceptance rate of ``x`` and ``y`` pooled, as many rows of each, among ``k`` neighbours.
+def kbet(
+    x: np.ndarray, y: np.ndarray, *, k: int = 50, alpha: float = 0.05, balance: bool = True, seed: int = 0
+) -> float:
+    """The kBET acceptance rate of ``x`` and ``y`` pooled, among ``k`` neighbours.
 
     The share of rows whose neighbourhood a chi² test at ``alpha`` does not tell from the pooled mix. Higher is
-    better mixed.
+    better mixed. With ``balance``, as many rows of each, drawn with ``seed``; otherwise every row.
     """
-    X, batches = _balanced(x, y, seed)
+    if balance:
+        X, batches = _balanced(x, y, seed)
+    else:
+        X, batches = np.concatenate([x, y]), np.r_[np.ones(len(x)), np.zeros(len(y))]
     idx = NearestNeighbors(n_neighbors=min(k, len(X) - 1)).fit(X).kneighbors(return_distance=False)
     codes = pd.factorize(batches)[0]
     n = codes.max() + 1

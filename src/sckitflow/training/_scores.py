@@ -80,7 +80,8 @@ def pooled(fn: Callable[..., float], *, on: str = "target", max_cells: int = 409
     """
 
     def score(groups: Sequence[Group]) -> float:
-        _need_sources(groups, on)
+        if on == "source":
+            _need_sources(groups)
         pred, other = (np.concatenate([getattr(g, k) for g in groups]) for k in ("pred", on))
         rng = np.random.default_rng(seed)
         if on == "source":  # row-aligned: keep the pairs
@@ -91,8 +92,8 @@ def pooled(fn: Callable[..., float], *, on: str = "target", max_cells: int = 409
     return score
 
 
-def _need_sources(groups: Sequence[Group], on: str = "source") -> None:
-    if on == "source" and any(g.source is None for g in groups):
+def _need_sources(groups: Sequence[Group]) -> None:
+    if any(g.source is None for g in groups):
         raise ValueError("this score needs each prediction's source cells, and the validation batches have none.")
 
 
@@ -124,14 +125,18 @@ def pseudobulk(
 ) -> Score:
     """``fn(delta, delta_hat, w)`` per group, aggregated over groups: cf-train's weighted metrics.
 
-    Deltas are the group means less the mean of all target cells; ``weights`` maps a group to its per-feature
-    weights (e.g. scperteval's), uniform where ``None`` or missing.
+    Deltas are the group means less the mean of all target cells; ``weights`` maps every group, by its
+    ``group_by`` value tuple, to its per-feature weights (e.g. scperteval's); ``None``: uniform.
     """
 
     def score(groups: Sequence[Group]) -> float:
         deltas, deltas_hat = _deltas(groups)
-        uniform = np.full(deltas.shape[1], 1 / deltas.shape[1])
-        ws = [uniform if weights is None else np.asarray(weights.get(g.group, uniform)) for g in groups]
+        if weights is None:
+            ws = [np.full(deltas.shape[1], 1 / deltas.shape[1])] * len(groups)
+        elif missing := [g.group for g in groups if g.group not in weights]:
+            raise KeyError(f"no weights for the groups {missing}; `weights` is keyed by `group_by` value tuples.")
+        else:
+            ws = [np.asarray(weights[g.group]) for g in groups]
         return float(aggregate(np.array([fn(d, dh, w) for d, dh, w in zip(deltas, deltas_hat, ws, strict=True)])))
 
     return score
@@ -308,7 +313,7 @@ SCORES_REGISTRY: dict[str, ScoreConfig] = {
 class ValidationScores(pl.Callback):
     """Scores each validation set from the predictions of every group it saw.
 
-    Runs every ``every`` validations and on ``trainer.validate`` (e.g. of the best checkpoint), and logs
+    Runs on every validation of a fit and on ``trainer.validate`` (e.g. of the best checkpoint), and logs
     ``{val_name}/{name}`` through the plan.
 
     .. code-block:: python
@@ -316,19 +321,21 @@ class ValidationScores(pl.Callback):
         scores = ValidationScores(["c2st", "e-dist-sq", "variance_recovery"])
         pl.Trainer(callbacks=[scores, ModelCheckpoint(monitor="val/c2st")]).fit(plan, datamodule=dmod)
 
-    To score differently -- many scalars from one call, figures, schedules of its own -- override :meth:`score`.
+    It scores every validation, so ``ModelCheckpoint`` and ``EarlyStopping`` see a new value each time; to score
+    less often, validate less often (``check_val_every_n_epoch``, ``val_check_interval``). To score differently --
+    many scalars from one call, figures -- override :meth:`score`; a subclass that skips validations leaves the
+    last value in ``trainer.callback_metrics``, so do not monitor what it skips.
 
     :param scores: Names from :data:`SCORES_REGISTRY`, or ``{name: score}``, a score being a :class:`ScoreConfig`,
         its spec (``{"type": "sckitflow.scores.kbet", "version": 1, "k": 30}``, another package's types too), or a
         :data:`Score` itself, e.g. ``pseudobulk(wmse, weights)``. Configs are built in ``setup``, with the fit's
         datamodule.
-    :param every: Score every this many validations; the others keep nothing.
     :param max_cells: Keep at most this many cells per group, each with every prediction sample.
     """
 
-    def __init__(
-        self, scores: Sequence[str] | Mapping[str, Score] = (), *, every: int = 1, max_cells: int = 4096
-    ) -> None:
+    def __init__(self, scores: Sequence[str] | Mapping[str, Score] = (), *, max_cells: int = 4096) -> None:
+        if isinstance(scores, str):
+            scores = [scores]
         if not isinstance(scores, Mapping):
             scores = {name: SCORES_REGISTRY[name] for name in scores}
         self.scores: dict[str, ScoreConfig | Score] = {
@@ -336,21 +343,21 @@ class ValidationScores(pl.Callback):
             for name, score in scores.items()
         }
         self._built: dict[str, Score] = {}
-        self.every, self.max_cells = every, max_cells
+        self.max_cells = max_cells
         self.validations = 0  # finished validations of a fit, sanity checks and `trainer.validate` not counted
         self._kept: dict[str, dict[tuple | None, dict[str, list[np.ndarray]]]] = {}
 
     def setup(self, trainer: pl.Trainer, pl_module: pl.LightningModule, stage: str) -> None:
+        """Builds the configs with the fit's datamodule, and has the plan return its validation batches."""
+        metrics = getattr(pl_module, "metrics", None)
+        if metrics is not None and (clash := sorted(set(self.scores) & {n for m in metrics.values() for n in m})):
+            raise ValueError(f"{clash} name both a plan metric and a score, and both log `{{val_name}}/{{name}}`.")
+        pl_module.validation_outputs = True
         datamodule = getattr(trainer, "datamodule", None)
         self._built = {
             name: score.build(datamodule) if isinstance(score, ScoreConfig) else score
             for name, score in self.scores.items()
         }
-
-    def _due(self, trainer: pl.Trainer) -> bool:
-        if trainer.sanity_checking:
-            return False
-        return trainer.state.fn == "validate" or self.validations % self.every == 0
 
     def on_validation_epoch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         self._kept = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
@@ -364,7 +371,7 @@ class ValidationScores(pl.Callback):
         batch_idx: int,
         dataloader_idx: int = 0,
     ) -> None:
-        if outputs is None or not self._due(trainer):
+        if outputs is None or trainer.sanity_checking:
             return
         kept = self._kept[outputs["val_name"]][outputs["group"]]
         n = len(outputs["target"])
@@ -380,9 +387,8 @@ class ValidationScores(pl.Callback):
                 kept[key].append((value.float() if value.is_floating_point() else value).numpy())
 
     def on_validation_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
-        due = self._due(trainer)
         kept, self._kept = self._kept, {}
-        if due:
+        if not trainer.sanity_checking:
             for val_name, groups in kept.items():
                 groups = [
                     Group(group, **{k: np.concatenate(v) for k, v in arrays.items()})
@@ -402,3 +408,9 @@ class ValidationScores(pl.Callback):
         ``trainer.validate`` run.
         """
         return {name: score(groups) for name, score in self._built.items()}
+
+    def state_dict(self) -> dict[str, int]:
+        return {"validations": self.validations}
+
+    def load_state_dict(self, state_dict: dict[str, int]) -> None:
+        self.validations = state_dict["validations"]

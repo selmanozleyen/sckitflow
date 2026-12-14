@@ -13,12 +13,13 @@ from anndata.acc import A
 from sckitflow._predict import predict_adata
 from sckitflow.core._types import PredictionData
 from sckitflow.core.methods import CFMTraining, ODEInference, ODEInferenceConfig
+from sckitflow.core.metrics import EnergyDistance, EnergyDistanceConfig, MeanAggregatedRSquared
 from sckitflow.core.nn import MLPConfig, NeuralVelocity, NeuralVelocityConfig
 from sckitflow.core.nn.blocks._time_features import TorchCFMTimeFeaturesConfig
 from sckitflow.data import DataManagerConfig, FlowDataModule
 from sckitflow.data._dims import DataDimensions
 from sckitflow.data._group_encoders import OneHotEncoderConfig
-from sckitflow.training import TrainingPlan
+from sckitflow.training import SCORES_REGISTRY, ScoreConfig, TrainingPlan, ValidationScores
 
 DRUGS = ("control", "a", "b", "c")
 GROUPS = {"groups": ("cell_line",), "groups_encoding": {"cell_line": OneHotEncoderConfig(categories=("c1", "c2"))}}
@@ -480,16 +481,12 @@ def test_validation_step_refuses_rows_that_are_no_whole_number_of_samples():
 
 
 def test_plan_builds_metric_configs():
-    from sckitflow.core.metrics import EnergyDistance, EnergyDistanceConfig
-
     plan, _ = _val_batch({"metrics": {"e": EnergyDistanceConfig(squared=True)}, "val_names": ("a", "b")})
     assert isinstance(plan.metrics["a"]["e"], EnergyDistance) and plan.metrics["a"]["e"].squared
     assert plan.metrics["a"]["e"] is not plan.metrics["b"]["e"]
 
 
 def test_validation_scores_log_every_registered_score(dims):
-    from sckitflow.training import SCORES_REGISTRY, ValidationScores
-
     trainer, *_ = _scored_fit(dims, ValidationScores(list(SCORES_REGISTRY), max_cells=64))
     logged = trainer.callback_metrics
     assert {f"{val}/{name}" for val in ("val1", "val2") for name in SCORES_REGISTRY} <= set(logged)
@@ -497,14 +494,10 @@ def test_validation_scores_log_every_registered_score(dims):
 
 
 def test_validation_scores_one_name():
-    from sckitflow.training import ValidationScores
-
     assert list(ValidationScores("c2st").scores) == ["c2st"]
 
 
 def test_validation_scores_every_validation_and_on_validate(dims):
-    from sckitflow.training import ValidationScores
-
     seen = []
 
     def spy(groups):
@@ -521,8 +514,6 @@ def test_validation_scores_every_validation_and_on_validate(dims):
 
 
 def test_validation_scores_keep_max_cells_with_every_sample(dims):
-    from sckitflow.training import ValidationScores
-
     kept = []
     callback = ValidationScores({"spy": lambda groups: kept.extend(groups) or 0.0}, max_cells=2)
     _scored_fit(dims, callback, inference=_noise_inference(dims, n_samples=3))
@@ -535,16 +526,11 @@ def test_validation_scores_keep_max_cells_with_every_sample(dims):
 
 
 def test_validation_scores_refuse_a_name_a_plan_metric_has(dims):
-    from sckitflow.core.metrics import MeanAggregatedRSquared
-    from sckitflow.training import ValidationScores
-
     with pytest.raises(ValueError, match="name both a plan metric and a score"):
         _scored_fit(dims, ValidationScores(["r_squared"]), metrics={"r_squared": MeanAggregatedRSquared()})
 
 
 def test_validation_scores_score_can_be_overridden(dims):
-    from sckitflow.training import ValidationScores
-
     class Many(ValidationScores):
         def score(self, val_name, groups, trainer, pl_module):
             return {"n_groups": len(groups), "validation": self.validations}
@@ -558,8 +544,6 @@ def test_validation_scores_from_specs_and_plugin_components(dims):
     """A score is a modelbinder component: sckitflow's by spec, another package's registered alike, both built in
     `setup` with the fit's datamodule."""
     from modelbinder.registry import component
-
-    from sckitflow.training import ScoreConfig, ValidationScores
 
     @component("sckitflowtest.scores.n_obs")
     class NObs(ScoreConfig):
@@ -578,3 +562,22 @@ def test_validation_scores_from_specs_and_plugin_components(dims):
     trainer, *_ = _scored_fit(dims, callback)
     assert trainer.callback_metrics["val1/n_obs"] == 40 + 2
     assert 0 <= trainer.callback_metrics["val1/kbet"] <= 1
+
+
+def test_scores_on_held_out_split(dims):
+    adata = _adata()
+    dm = _datamodule(adata, **GROUPS, split_by="split", control_values_dict={"drug": "control"}).dm
+    dmod = FlowDataModule.from_adata(adata, dm, test_split="val2", batch_size=8)
+    assert dmod.val_names == ["val1"]
+    assert dmod.state_dict()["test_split"] == "val2"
+    inference = _inference(_module(), dims)
+    plan = TrainingPlan(CFMTraining(inference.module, dims=dims), inference_method=inference, val_names=dmod.val_names)
+
+    def score(groups):
+        assert {g.group[1] for g in groups} == {"c"}
+        return len(groups)
+
+    callback = ValidationScores({"groups": score})
+    trainer = _trainer(callbacks=[callback])
+    assert trainer.test(plan, datamodule=dmod) == [{"test/groups": 2.0}]
+    assert callback.validations == 0

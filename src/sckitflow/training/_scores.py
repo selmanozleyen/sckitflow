@@ -314,7 +314,9 @@ class ValidationScores(pl.Callback):
     """Scores each validation set from the predictions of every group it saw.
 
     Runs on every validation of a fit and on ``trainer.validate`` (e.g. of the best checkpoint), and logs
-    ``{val_name}/{name}`` through the plan.
+    ``{val_name}/{name}`` through the plan. With a held-out ``FlowDataModule(test_split=...)``,
+    ``trainer.test`` evaluates the same scores as ``test/{name}``. For global population scores,
+    use one evaluation device: distributed logging averages the scores computed on each rank.
 
     .. code-block:: python
 
@@ -386,7 +388,18 @@ class ValidationScores(pl.Callback):
                 )
                 kept[key].append((value.float() if value.is_floating_point() else value).numpy())
 
+    on_test_epoch_start = on_validation_epoch_start
+    on_test_batch_end = on_validation_batch_end
+
     def on_validation_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        self._log_scores(trainer, pl_module)
+        if not trainer.sanity_checking and trainer.state.fn == "fit":
+            self.validations += 1
+
+    def on_test_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        self._log_scores(trainer, pl_module)
+
+    def _log_scores(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         kept, self._kept = self._kept, {}
         if not trainer.sanity_checking:
             for val_name, groups in kept.items():
@@ -396,8 +409,6 @@ class ValidationScores(pl.Callback):
                 ]
                 for name, value in self.score(val_name, groups, trainer, pl_module).items():
                     pl_module.log(f"{val_name}/{name}", float(value), sync_dist=True)
-        if not trainer.sanity_checking and trainer.state.fn != "validate":
-            self.validations += 1
 
     def score(
         self, val_name: str, groups: Sequence[Group], trainer: pl.Trainer, pl_module: pl.LightningModule

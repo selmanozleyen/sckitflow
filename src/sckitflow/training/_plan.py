@@ -157,6 +157,23 @@ class TrainingPlan(pl.LightningModule):
         if self.inference_method is None or (self.metrics is None and not self.validation_outputs):
             return None
 
+        val_name = self._val_names[dataloader_idx]
+        output = self._evaluation_output(batch, batch_idx, dataloader_idx, val_name)
+        if self.metrics is not None:
+            for metric in self.metrics[val_name].values():
+                metric.update(output["pred"], output["target"])
+            self._scored.add(val_name)
+        return output
+
+    def test_step(self, batch: StepData, batch_idx: int) -> ValidationOutput:
+        """Return held-out predictions for a whole-pass score callback."""
+        if self.inference_method is None:
+            raise ValueError("Testing requires an inference method.")
+        return self._evaluation_output(batch, batch_idx, 0, "test")
+
+    def _evaluation_output(
+        self, batch: StepData, batch_idx: int, dataloader_idx: int, split_name: str
+    ) -> ValidationOutput:
         generator = generators(self.seed, VALIDATE, dataloader_idx, batch_idx, device=self.device)
         preds = self.inference_method.predict(batch, generator=generator, **self._predict_kwargs)
         # score every sample, not their mean: the metrics compare distributions, and a mean over samples shrinks one
@@ -169,12 +186,6 @@ class TrainingPlan(pl.LightningModule):
             targets = self._target_transform(targets)
         preds, targets = torch.as_tensor(preds), torch.as_tensor(targets)
 
-        val_name = self._val_names[dataloader_idx]
-        if self.metrics is not None:
-            for metric in self.metrics[val_name].values():
-                metric.update(preds, targets)
-            self._scored.add(val_name)
-
         def per_sample(x: torch.Tensor | None) -> torch.Tensor | None:  # samples are stacked sample-major
             if x is None:
                 return None
@@ -183,7 +194,7 @@ class TrainingPlan(pl.LightningModule):
             return x.repeat(len(preds) // len(x), *(1,) * (x.dim() - 1))
 
         return ValidationOutput(
-            val_name=val_name,
+            val_name=split_name,
             group=batch.get("group"),
             pred=preds.detach(),
             target=targets.detach(),

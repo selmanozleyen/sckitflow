@@ -21,6 +21,7 @@ class GroupsDataSchema(StrictDataSchema):
         groups: Collection[str] | None = None,
         groups_reps: dict[str, str] | None = None,
         groups_encoding: dict[str, GroupEncoderConfig] | None = None,
+        match_on: Collection[str] | None = None,
     ) -> None:
         """Initializes the data schema.
 
@@ -40,10 +41,16 @@ class GroupsDataSchema(StrictDataSchema):
             Encoders are frozen configs that build their fitted transformer on demand, so they carry no
             callables and stay serializable. Defaults to `None`.
         :type groups_encoding: class: `dict[str, GroupEncoderConfig] | None`
+
+        :param match_on: The `.obs` columns a target's controls must share with it. ``None`` matches on
+            ``groups``. A column outside ``groups`` only picks the controls and is not encoded (CellFlow's
+            ``split_covariates``); a group left out is encoded but not matched on; ``()`` draws any control.
+        :type match_on: class: `Collection[str] | None`
         """
         self._groups = [] if groups is None else groups
         self._groups_reps = {} if groups_reps is None else groups_reps
         self._groups_encoders: dict[str, GroupEncoderConfig] = {} if groups_encoding is None else groups_encoding
+        self._match_on = tuple(self._groups) if match_on is None else tuple(match_on)
         super().__init__()
 
     def _verify_args(self) -> None:
@@ -83,6 +90,16 @@ class GroupsDataSchema(StrictDataSchema):
     def groups(self) -> Collection[str]:
         """Exposes to `groups` parameter set at initialization."""
         return self._groups
+
+    @property
+    def match_on(self) -> tuple[str, ...]:
+        """The columns a target's controls must share with it."""
+        return self._match_on
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        """The columns a batch groups on before the conditions: ``groups``, then the ``match_on`` ones outside them."""
+        return (*self._groups, *(c for c in self._match_on if c not in self._groups))
 
     @property
     def groups_reps(self) -> dict[str, str]:

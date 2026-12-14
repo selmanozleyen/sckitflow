@@ -47,7 +47,9 @@ Controls are not passed separately: they are cells of the same `AnnData`, picked
   column of every listed level holds that value (`drug1 == drug2 == "control"`).
 - `matched_pairs` names source and target groups outright instead.
 
-A target is matched to controls sharing its `groups` values. The training loader keeps **only the control
+A target is matched to controls sharing its `groups` values, or its `match_on` values when set: a column there
+outside `groups` only picks the controls (a plate or time point), a group left out is encoded but not matched on,
+and `match_on: []` lets any control serve any target. The training loader keeps **only the control
 cells in memory**, shared by every split, and streams the rest; the memory cost is the number of controls
 times the state width. Prediction reads them per group.
 

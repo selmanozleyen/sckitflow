@@ -197,8 +197,9 @@ class _StepDataBridge:
         self._starget_state_loc = target_sample_rep
         # The sources' state: their own rep when the schema gives them one, else the targets'.
         self._source_state_loc = source_sample_rep if source_sample_rep is not None else target_sample_rep
-        # group_by = group columns + categorical condition columns (continuous covs are streamed reps).
-        self._group_cols: tuple[str, ...] = (*groups_schema.groups, *condition_schema.all_condition_cols)
+        # group_by = group columns (and the columns controls are only matched on) + categorical condition columns
+        # (continuous covs are streamed reps).
+        self._group_cols: tuple[str, ...] = (*groups_schema.columns, *condition_schema.all_condition_cols)
         # Fixed matching (`matched_keys`) rides as one derived column shared by a target group and the source
         # group it flows from -- appended to `group_by` so annbatch can `match_on` it, and stripped back off
         # before a leaf is used as a group identity (see `_strip`).
@@ -411,8 +412,8 @@ class _StepDataBridge:
     ) -> Stream | None:
         # Under fixed matching the pair column *is* the match: one id shared by a target group and the source
         # group it flows from, which is the only thing annbatch's value-equality matching can key on. Otherwise a
-        # target is matched to whatever shares its group columns.
-        match_cols = self._pair_cols or tuple(self._groups_schema.groups)
+        # target is matched to whatever shares its `match_on` columns (by default its group columns; none: any).
+        match_cols = self._pair_cols or self._groups_schema.match_on
         # The control stream carries the pair column so `match_on` can reach it; without one it groups on the
         # full group columns (what its weights' keys are).
         group_by = [*self._group_cols, *self._pair_cols]

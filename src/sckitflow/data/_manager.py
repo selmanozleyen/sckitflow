@@ -10,7 +10,7 @@ from anndata import AnnData
 from anndata.acc import A, AdRef, ItemAcc, MultiAcc
 from boundannbatch import obs_columns
 from modelbinder.registry import ComponentConfig, component
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 
 if TYPE_CHECKING:
     import torch
@@ -161,6 +161,7 @@ class DataManager:
             groups=config.groups,
             groups_reps=config.groups_reps,
             groups_encoding=config.groups_encoding,
+            match_on=config.match_on,
         )
 
     @property
@@ -681,8 +682,8 @@ class DataManager:
 
     @property
     def group_cols(self) -> tuple[str, ...]:
-        """The columns a batch groups on, the group columns then the categorical condition columns."""
-        return (*tuple(self._groups_data_schema.groups), *self._condition_data_schema.all_condition_cols)
+        """The columns a batch groups on: the groups, the ``match_on`` columns outside them, then the conditions."""
+        return (*self._groups_data_schema.columns, *self._condition_data_schema.all_condition_cols)
 
     @property
     def control_values_dict(self) -> dict[str, str] | None:
@@ -786,6 +787,13 @@ class DataManagerConfig(ComponentConfig):
     initialize the grouping data schema. Encoders are frozen configs that build their fitted transformer on
     demand, and the categorical ones list their categories explicitly."""
 
+    match_on: tuple[str, ...] | None = None
+    """The `.obs` columns a target's controls must share with it, CellFlow's ``split_covariates``. ``None``
+    matches on ``groups``, as before. A column outside ``groups`` only picks the controls and needs no
+    representation (e.g. the plate or time point a target's controls come from); a group left out is still encoded
+    but matched on nothing (e.g. a time every target draws the first time point's controls for); ``()`` draws any
+    control. Ignored under ``matched_pairs``, which names the source outright."""
+
     rep_lin: RepField | None = None
     """The linear coupling representation (a reference, as ``target_sample_rep``), holding the
     features source and target share; used when matching distributions over partially incomparable states.
@@ -798,6 +806,18 @@ class DataManagerConfig(ComponentConfig):
     target_rep_quad: RepField | None = None
     """The quadratic coupling representation of the targets (a reference), holding the features
     only the target space has; used when matching distributions over incomparable spaces."""
+
+    @model_validator(mode="after")
+    def _match_on_names_no_condition(self) -> DataManagerConfig:
+        conditions = {c for cols in (self.categorical_conditions or {}).values() for c in cols}
+        if overlap := sorted(conditions.intersection(self.match_on or ())):
+            raise ValueError(
+                f"match_on names condition columns {overlap}; a control never shares a target's condition, so no "
+                "target would find a control. Match on columns the controls share with their targets."
+            )
+        if self.match_on is not None and len(set(self.match_on)) != len(self.match_on):
+            raise ValueError(f"match_on names a column twice: {list(self.match_on)}.")
+        return self
 
     @field_validator("continuous_conditions", "target_continuous_covs")
     @classmethod

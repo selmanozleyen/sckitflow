@@ -566,3 +566,62 @@ class TestGetRequiredFields:
             A.obsm["dose"],
             A.layers["resp"],
         ]
+
+
+class TestMatchOn:
+    """``match_on``: the columns a target's controls share with it, apart from the encoded ``groups``."""
+
+    @staticmethod
+    def _tagged(adata: AnnData) -> tuple[AnnData, dict[str, int]]:
+        """``X[:, 0]`` holds each cell's cell line id, so a batch's sources say where they came from."""
+        ad = adata.copy()
+        ids = {c: i for i, c in enumerate(ad.obs["cell_line"].cat.categories)}
+        ad.X[:, 0] = ad.obs["cell_line"].map(ids).to_numpy(dtype=np.float32)
+        return ad, ids
+
+    @staticmethod
+    def _cell_lines(state) -> set[int]:
+        return {round(v) for v in state[:, 0].tolist()}
+
+    def test_a_match_only_column_picks_the_controls_and_is_not_encoded(self, adata_small: AnnData):
+        ad, ids = self._tagged(adata_small)
+        dm = _make_manager(
+            groups=None, groups_reps=None, match_on=("cell_line",), control_values_dict={"drug": "control"}
+        )
+        el = dm.get_eval_loader(ad)
+
+        assert el.group_cols == ("cell_line", "drug")  # so predictions still name their cell line
+        n = 0
+        for step_data, leaf in el:
+            assert self._cell_lines(step_data["source_state"]) == {ids[leaf[0]]}
+            assert "cell_line" not in (step_data["target_group_data"] or {})
+            n += 1
+        assert n == ad.obs["cell_line"].nunique() * (ad.obs["drug"].nunique() - 1)
+
+    def test_training_binds_controls_on_a_match_only_column(self, adata_small: AnnData):
+        ad, _ = self._tagged(adata_small)
+        dm = _make_manager(
+            groups=None, groups_reps=None, match_on=("cell_line",), control_values_dict={"drug": "control"}
+        )
+        batches = list(dm.get_dataloaders(ad, batch_size=8)["train"])
+        assert batches
+        for step_data in batches:
+            assert self._cell_lines(step_data["source_state"]) == self._cell_lines(step_data["target_state"])
+
+    def test_a_group_left_out_of_match_on_is_encoded_but_draws_any_control(self, adata_small: AnnData):
+        ad, ids = self._tagged(adata_small)
+        dm = _make_manager(match_on=(), control_values_dict={"drug": "control"})
+        crossed = False
+        for step_data, leaf in dm.get_eval_loader(ad):
+            assert "cell_line" in step_data["target_group_data"]
+            crossed |= self._cell_lines(step_data["source_state"]) != {ids[leaf[0]]}
+        assert crossed, "with nothing to match on, some target must draw another cell line's controls"
+
+    def test_default_matches_on_the_groups(self, adata_small: AnnData):
+        ad, ids = self._tagged(adata_small)
+        for step_data, leaf in _make_manager(control_values_dict={"drug": "control"}).get_eval_loader(ad):
+            assert self._cell_lines(step_data["source_state"]) == {ids[leaf[0]]}
+
+    def test_matching_on_a_condition_column_is_rejected(self):
+        with pytest.raises(ValueError, match="condition columns"):
+            _make_manager(match_on=("drug",))

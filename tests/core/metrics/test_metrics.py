@@ -152,3 +152,11 @@ def test_pseudobulk_metrics_by_hand():
     deltas = np.array([[1.0, 0.0], [-1.0, 2.0]])
     assert M.variance_recovery(deltas, deltas / 2) == pytest.approx(0.25)
     assert M.variance_recovery(deltas, np.zeros_like(deltas)) == 0.0
+
+
+def test_ilisi_and_kbet_match_scib_metrics():
+    """Values scib-metrics 0.6.2 gives here, ``ilisi_knn`` on 90 and ``kbet`` on 50 sklearn neighbours."""
+    rng = np.random.default_rng(1)
+    x, y = rng.normal(size=(300, 5)), rng.normal(0.5, 1, size=(300, 5))
+    assert M.ilisi(x, y) == pytest.approx(0.737867, abs=1e-5)
+    assert M.kbet(x, y) == pytest.approx(0.395)

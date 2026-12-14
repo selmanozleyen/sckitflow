@@ -485,3 +485,37 @@ def test_validation_scores_every_and_on_validate(dims):
     trainer.validate(plan, datamodule=dmod)  # e.g. the best checkpoint's: always scored
     assert len(seen) == 3 * 2
     assert seen[0] == [("c1", "b"), ("c2", "b")]  # every group of val1 the pass sampled
+
+
+def test_validation_scores_keep_max_cells_with_every_sample(dims):
+    from sckitflow.training import ValidationScores
+
+    inference = _noise_inference(dims, n_samples=3)
+    plan = TrainingPlan(CFMTraining(inference.module, dims=dims), inference_method=inference)
+    dmod = _datamodule(_adata(), **GROUPS, split_by="split", control_values_dict={"drug": "control"})
+    dmod.setup("fit")
+    batch = next(iter(dmod.val_dataloader()[0]))
+    out = plan.validation_step(batch, 0)
+    callback = ValidationScores(max_cells=2)
+    trainer = _trainer()
+    callback.on_validation_epoch_start(trainer, plan)
+    callback.on_validation_batch_end(trainer, plan, out, batch, 0)
+    callback.on_validation_batch_end(trainer, plan, out, batch, 1)  # full: keeps nothing more
+    kept = callback._kept[out["val_name"]][out["group"]]
+    n = len(out["target"])
+    (pred,), (source,) = kept["pred"], kept["source"]
+    np.testing.assert_array_equal(pred, out["pred"].reshape(3, n, 2)[:, :2].reshape(-1, 2).numpy())  # cells 0, 1
+    np.testing.assert_array_equal(source, out["source"].reshape(3, n, 2)[:, :2].reshape(-1, 2).numpy())
+    assert [len(t) for t in kept["target"]] == [2]
+
+
+def test_validation_scores_score_can_be_overridden(dims):
+    from sckitflow.training import ValidationScores
+
+    class Many(ValidationScores):
+        def score(self, val_name, groups, trainer, pl_module):
+            return {"n_groups": len(groups), "validation": self.validations}
+
+    trainer, *_ = _scored_fit(dims, Many(), max_steps=4)
+    assert trainer.callback_metrics["val1/n_groups"] == 2
+    assert trainer.callback_metrics["val1/validation"] == 1  # the second validation

@@ -153,23 +153,27 @@ class ValidationScores(pl.Callback):
         scores = ValidationScores(["c2st", "e-dist-sq", "variance_recovery"])
         pl.Trainer(callbacks=[scores, ModelCheckpoint(monitor="val/c2st")]).fit(plan, datamodule=dmod)
 
+    To score differently -- many scalars from one call, figures, schedules of its own -- override :meth:`score`.
+
     :param scores: Names from :data:`SCORES_REGISTRY`, or ``{name: Score}`` -- e.g.
         ``{"wmse_w": pseudobulk(wmse, weights)}``, or a function of :class:`Group` reading obs labels through
         ``target_row``.
     :param every: Score every this many validations; the others keep nothing.
-    :param max_cells: Keep at most this many prediction rows and target rows per group.
+    :param max_cells: Keep at most this many cells per group, each with every prediction sample.
     """
 
-    def __init__(self, scores: Sequence[str] | Mapping[str, Score], *, every: int = 1, max_cells: int = 4096) -> None:
+    def __init__(
+        self, scores: Sequence[str] | Mapping[str, Score] = (), *, every: int = 1, max_cells: int = 4096
+    ) -> None:
         self.scores = dict(scores) if isinstance(scores, Mapping) else {name: SCORES_REGISTRY[name] for name in scores}
         self.every, self.max_cells = every, max_cells
-        self._validations = 0
+        self.validations = 0  # finished validations of a fit, sanity checks and `trainer.validate` not counted
         self._kept: dict[str, dict[tuple | None, dict[str, list[np.ndarray]]]] = {}
 
     def _due(self, trainer: pl.Trainer) -> bool:
         if trainer.sanity_checking:
             return False
-        return trainer.state.fn == "validate" or self._validations % self.every == 0
+        return trainer.state.fn == "validate" or self.validations % self.every == 0
 
     def on_validation_epoch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         self._kept = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
@@ -186,27 +190,38 @@ class ValidationScores(pl.Callback):
         if outputs is None or not self._due(trainer):
             return
         kept = self._kept[outputs["val_name"]][outputs["group"]]
-        n_pred, n_target = sum(map(len, kept["pred"])), sum(map(len, kept["target"]))
+        n = len(outputs["target"])
+        take = min(n, self.max_cells - sum(map(len, kept["target"])))
+        if take <= 0:
+            return
         for key, value in outputs.items():
-            if isinstance(value, torch.Tensor):
-                room = self.max_cells - (n_target if key in ("target", "target_row") else n_pred)
-                if room > 0:
-                    kept[key].append(
-                        value[:room].detach().float().cpu().numpy()
-                        if value.is_floating_point()
-                        else value[:room].cpu().numpy()
-                    )
+            if isinstance(value, torch.Tensor):  # per cell (n rows), or per sample and cell, sample-major
+                value = value.detach().cpu()
+                value = (
+                    value[:take] if len(value) == n else value.reshape(-1, n, *value.shape[1:])[:, :take].flatten(0, 1)
+                )
+                kept[key].append((value.float() if value.is_floating_point() else value).numpy())
 
     def on_validation_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         due = self._due(trainer)
-        if not trainer.sanity_checking and trainer.state.fn != "validate":
-            self._validations += 1
         kept, self._kept = self._kept, {}
-        if not due:
-            return
-        for val_name, groups in kept.items():
-            groups = [
-                Group(group, **{k: np.concatenate(v) for k, v in arrays.items()}) for group, arrays in groups.items()
-            ]
-            for name, score in self.scores.items():
-                pl_module.log(f"{val_name}/{name}", float(score(groups)), sync_dist=True)
+        if due:
+            for val_name, groups in kept.items():
+                groups = [
+                    Group(group, **{k: np.concatenate(v) for k, v in arrays.items()})
+                    for group, arrays in groups.items()
+                ]
+                for name, value in self.score(val_name, groups, trainer, pl_module).items():
+                    pl_module.log(f"{val_name}/{name}", float(value), sync_dist=True)
+        if not trainer.sanity_checking and trainer.state.fn != "validate":
+            self.validations += 1
+
+    def score(
+        self, val_name: str, groups: Sequence[Group], trainer: pl.Trainer, pl_module: pl.LightningModule
+    ) -> Mapping[str, float]:
+        """The scores of one validation set, ``{name: value}``, logged as ``{val_name}/{name}``.
+
+        ``self.validations`` counts the validations before this one; ``trainer.state.fn == "validate"`` marks a
+        ``trainer.validate`` run.
+        """
+        return {name: score(groups) for name, score in self.scores.items()}

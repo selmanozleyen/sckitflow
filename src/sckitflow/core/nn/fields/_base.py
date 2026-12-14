@@ -3,6 +3,7 @@ from __future__ import annotations
 import abc
 
 import torch
+from pydantic import Field, model_validator
 
 from sckitflow.core._utils import ensure_2d_tensor_with_singleton_trailing_dim, make_concatenation_possible
 from sckitflow.core.nn._config import ModuleConfig
@@ -19,6 +20,7 @@ __all__ = ["NeuralFieldMixin", "BaseNeuralFieldConfig"]
 STATE_ENCODER_KEY = "state_encoder"
 CONDITIONING_LAYER_KEY = "conditioning"
 CONDITION_ENCODER_KEY = "condition_encoder"
+CONDITION_DROPOUT_KEY = "condition_dropout"
 SOURCE_ENCODER_KEY = "source_encoder"
 TIME_FEATURES_KEY = "time_features"
 T_ENCODER_KEY = "t_encoder"
@@ -108,6 +110,8 @@ class NeuralFieldMixin(abc.ABC, torch.nn.Module):
             )
             # We update the list of conditioning signals' dimensionality with the condition encoder's output dimension.
             latent_condition_dims_to_sum.append(cfg.condition_encoder.output_dim)
+            if cfg.condition_dropout_p > 0:
+                field_dict[CONDITION_DROPOUT_KEY] = torch.nn.Dropout(cfg.condition_dropout_p)
 
         # ---- B-5 Build source encoder ----
         # We build the optional source encoder -- this module is needed to enforce source-conditioning, required
@@ -186,6 +190,8 @@ class NeuralFieldMixin(abc.ABC, torch.nn.Module):
                     "The field was initialized with a condition encoder, but no condition data was passed to the model."
                 )
             z_cond = self._field[CONDITION_ENCODER_KEY](cond_dict)
+            if CONDITION_DROPOUT_KEY in self._field:
+                z_cond = self._field[CONDITION_DROPOUT_KEY](z_cond)
         else:
             z_cond = None
 
@@ -256,6 +262,10 @@ class BaseNeuralFieldConfig(ModuleConfig):
 
     condition_encoder: SetEncoderConfig | None = None
     """The configurations for the condition encoder."""
+    condition_dropout_p: float = Field(default=0.0, ge=0.0, lt=1.0)
+    """Dropout on the condition encoder's output, before it meets time and state: CellFlow's
+    ``cond_output_dropout``. A batch is one group, so all its observations share the mask. Active in training only;
+    needs a ``condition_encoder``."""
     source_encoder: MLPEncoderConfig | None = None
     """The configurations for the source state encoder."""
 
@@ -284,3 +294,9 @@ class BaseNeuralFieldConfig(ModuleConfig):
 
     field_decoder: MLPConfig | None = None
     """The ``MLPConfig`` for the field decoder."""
+
+    @model_validator(mode="after")
+    def _condition_dropout_needs_an_encoder(self) -> BaseNeuralFieldConfig:
+        if self.condition_dropout_p > 0 and self.condition_encoder is None:
+            raise ValueError("condition_dropout_p drops the condition encoder's output; set a condition_encoder.")
+        return self

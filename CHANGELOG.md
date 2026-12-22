@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning][].
 
 ### Added
 
+- `GaussianBridgePathConfig(sigma=..., sigma_min=0.01)` uses only the initial standard Gaussian draw. The default smooths the target with Gaussian noise of standard deviation 0.01 per coordinate, even when `sigma=0`. Set `sigma_min=0` for the exact target.
 - `Model.predict` generates individual draws from input cells and requested conditions, with optional velocity guidance for inverse problems. It runs on the model's device.
 - `ODEInference.predict` takes `n_samples`, `n_obs` and `velocity_transform` per call.
 - `DataManager.get_condition_tables` returns the `.uns` encoding tables the conditions read.
@@ -32,8 +33,9 @@ and this project adheres to [Semantic Versioning][].
 ### Changed
 
 - Unconditional ODE prediction and validation count standalone draws per group across batches. Those draws have no corresponding input row and omit row-specific responses.
+- Uniform time sampling covers the full interval. Noisy linear and trigonometric bridges and the Gaussian bridge with positive `sigma` and zero `sigma_min` have infinite expected squared velocity under uniform sampling. Masking the exact endpoints keeps autodiff finite there.
 
-- **Breaking**. Set `ModelConfig.flow` with an explicit initial distribution and move the training path to `flow.path`. Method configs no longer accept `generate_from_noise`, `noise_sampler` or `probability_path`. Custom fields that need the original observation declare `requires_source = True` on the built module. Custom method builders receive `flow`.
+- **Breaking**. Set `ModelConfig.flow` with an explicit initial distribution and move the training path to `flow.path`. Method configs no longer accept `generate_from_noise`, `noise_sampler` or `probability_path`. Custom fields that need the original observation declare `requires_source = True` on the built module. Custom method builders receive `flow`. Custom paths overriding `compute_xt` or `compute_ut` implement `sample` to return `(xt, ut)` from the same draw. Use `AdditiveNoisePathConfig` for custom configurations that need `sampler_cfg`, previously on `PathConfig`.
 - **Breaking**. `FlowMethodConfig` is removed, and `CFMTraining`, `ODEInference` and their configs' `build` take a built `flow=`. The field's `source_encoder` and the `source=` argument of fields and solvers are removed: the matched source reaches the field as the `"source_state"` condition, which `DataManagerConfig.conditions` now reserves. Weights saved with a `source_encoder` do not load.
 - **Breaking**. Prediction refuses inputs a model would ignore. `Model.predict(adata)` raises for a noise flow that never reads the cells, such as a field without a condition encoder. `predict_adata(..., source={})` raises for a transport model instead of predicting without sources.
 

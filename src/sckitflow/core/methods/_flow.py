@@ -71,6 +71,7 @@ class FlowConfig(ComponentConfig):
     path: PathConfig = LinearPathConfig()
 
     def build(self) -> Flow:
+        self.path.validate_initial(self.initial)
         return Flow(self, self.initial.build())
 
 

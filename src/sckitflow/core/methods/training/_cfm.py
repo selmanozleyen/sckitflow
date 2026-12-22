@@ -57,8 +57,7 @@ class CFMTraining(AbstractFlowMethod):
         shape = (x1.shape[0], self.dims.state_dim)
         x0 = self.flow.sample(inputs, shape, device=self.device, dtype=self.dtype, generator=generator)
         t = self.time_sampler((x0.shape[0],), generator=generator, device=x0.device, dtype=x0.dtype)
-        xt = self.probability_path.compute_xt(t, x0, x1, generator=generator)
-        ut = self.probability_path.compute_ut(t, xt, x0, x1)
+        xt, ut = self.probability_path.sample(t, x0, x1, generator=generator)
         vt = self.module(t, xt, condition_dict=self.field_conditions(inputs))
         loss = torch.nn.functional.mse_loss(vt, ut)
         return loss, {"loss": loss.detach()}  # a tensor: Lightning reads it back per logging interval, not per step

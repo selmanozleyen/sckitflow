@@ -22,7 +22,11 @@ from sckitflow.core.methods import (
 )
 from sckitflow.core.nn import MLPConfig, MLPEncoderConfig, NeuralVelocityConfig, SetEncoderConfig
 from sckitflow.core.probability_paths import (
+    EncDecPath,
+    GaussianBridgePathConfig,
+    LinearPath,
     LinearPathConfig,
+    TrigPath,
 )
 from sckitflow.data import DataManagerConfig, SourceConditionConfig
 
@@ -150,6 +154,33 @@ def test_custom_initial_shared_by_loss_and_prediction():
     assert infer.flow is train.flow
     with pytest.raises(ValueError, match="source observations"):
         infer.predict({**batch, "source_state": None}, generator=rng())
+
+
+@pytest.mark.parametrize("path_cls", [LinearPath, TrigPath, EncDecPath])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_joint_path_sample(path_cls, dtype):
+    path = path_cls(0.25, sampler_cfg=IsotropicGaussianNoiseSamplerConfig())
+    t = torch.tensor([1e-6, 0.1, 0.4, 0.8, 1.0 - 1e-6], dtype=dtype, requires_grad=True)
+    # A large offset rounds small path perturbations away in float32.
+    x = torch.full((5, 2), 1e7, dtype=dtype, requires_grad=True)
+    y = x.detach()
+
+    def rng():
+        return torch.Generator().manual_seed(11)
+
+    g = rng()
+    xt, ut = path.sample(t, x, y, generator=g)
+    ref = rng()
+    torch.testing.assert_close(xt, path.compute_xt(t, x, y, generator=ref))
+    assert torch.equal(g.get_state(), ref.get_state())
+    noise = torch.randn(x.shape, dtype=dtype, generator=rng())
+    if path_cls is LinearPath:
+        dot = 0.25 * (1 - 2 * t) / (2 * torch.sqrt(t * (1 - t)))
+        torch.testing.assert_close(ut, y - x + dot[:, None] * noise)
+    assert torch.isfinite(ut).all()
+    (xt + ut).sum().backward()
+    assert torch.isfinite(x.grad).all()
+    assert torch.isfinite(t.grad).all()
 
 
 def cross_space(initial, *, condition):
@@ -301,3 +332,39 @@ def test_custom_field_source(required):
     model.training_method.method.compute_loss(batch, generator=torch.Generator())
     model.inference_method.predict(batch, generator=torch.Generator())
     model.predict(cells()[:3] if required else None)
+
+
+def test_gaussian_bridge_flow():
+    path = GaussianBridgePathConfig(sigma=0.25)
+    assert path.build().sigma_min == 0.01
+    with pytest.raises(ValueError, match="standard Gaussian"):
+        FlowConfig(initial=SourceInitialConfig(), path=path).build()
+    with pytest.raises(ValueError, match="sampler_cfg"):
+        GaussianBridgePathConfig(sigma=0.25, sigma_min=0.01, sampler_cfg=IsotropicGaussianNoiseSamplerConfig())
+    noise = IsotropicGaussianNoiseSamplerConfig()
+    cfg = unpaired(noise).model_copy(update={"flow": FlowConfig(initial=noise, path=path)})
+    model = ModelConfig.from_spec(cfg.to_spec()).build(cells())
+    assert model.spec.flow.path == path
+    batch = {
+        "source_state": None,
+        "target_state": torch.ones(8, 2),
+        "target_condition_data": None,
+        "target_group_data": None,
+    }
+    loss, _ = model.training_method.compute_loss(batch, generator=torch.Generator())
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert all(torch.isfinite(p.grad).all() for p in model.module.parameters())
+    assert np.isfinite(model.predict(n_samples=3).X).all()
+
+
+def test_gaussian_bridge_uses_the_same_ode_as_linear():
+    cfg = spec(IsotropicGaussianNoiseSamplerConfig(), condition=True)
+    flow = FlowConfig(initial=cfg.flow.initial, path=GaussianBridgePathConfig(sigma=0.25, sigma_min=0.01))
+    model = cfg.model_copy(update={"flow": flow}).build(cells())
+    linear = cfg.build(cells())
+    linear.module.load_state_dict(model.module.state_dict())
+    data = cells()[:4]
+    pred = model.predict(data, n_samples=2, seed=42)
+    reference = linear.predict(data, n_samples=2, seed=42)
+    np.testing.assert_array_equal(pred.obsm["trajectory"], reference.obsm["trajectory"])

@@ -227,10 +227,13 @@
     :toctree: generated
 
     core.probability_paths.PathConfig
+    core.probability_paths.AdditiveNoisePathConfig
+    core.probability_paths.GaussianBridgePathConfig
     core.probability_paths.LinearPathConfig
     core.probability_paths.TrigPathConfig
     core.probability_paths.EncDecPathConfig
     core.probability_paths.BasePath
+    core.probability_paths.GaussianBridgePath
     core.probability_paths.LinearPath
     core.probability_paths.TrigPath
     core.probability_paths.EncDecPath

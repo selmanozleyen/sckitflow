@@ -92,6 +92,11 @@
 .. autosummary::
     :toctree: generated
 
+    core.methods.FlowConfig
+    core.methods.Flow
+    core.methods.FlowInputs
+    core.methods.InitialDistributionConfig
+    core.methods.SourceInitialConfig
     core.methods.CFMTrainingConfig
     core.methods.CFMTraining
     core.methods.MatchedTrainingConfig
@@ -100,7 +105,6 @@
     core.methods.ODEInference
     core.methods.TrainingMethodConfig
     core.methods.InferenceMethodConfig
-    core.methods.FlowMethodConfig
     core.methods.AbstractMethod
     core.methods.AbstractFlowMethod
     core.methods.SupportsTraining

@@ -17,9 +17,10 @@ from lightning.pytorch.utilities import move_data_to_device
 from tqdm import tqdm
 
 from sckitflow._random import PREDICT, generators
-from sckitflow.core._data_utils import get_tensor_dict_from_data, subscript_step_data
+from sckitflow.core._data_utils import subscript_step_data
 from sckitflow.core._types import PredictionData, StepData, concatenate_predictions, new_step_data
 from sckitflow.core.methods._base import SupportsInference
+from sckitflow.core.methods._flow import FlowInputs
 from sckitflow.core.methods.inference._ode import ODEInference
 from sckitflow.data._dims import DataDimensions
 from sckitflow.data._manager import DataManager
@@ -131,11 +132,10 @@ def _to_numpy(tensor: Any) -> np.ndarray:
 
 def _prediction_batch(method: SupportsInference, batch: StepData) -> StepData:
     """Standalone ODE draws belong to a group, with no row count or row-specific response metadata."""
-    conditions = (batch.get(k) for k in ("target_condition_data", "source_condition_data", "target_group_data"))
     if (
         isinstance(method, ODEInference)
         and batch["source_state"] is None
-        and not any(get_tensor_dict_from_data(c) for c in conditions)
+        and not FlowInputs.from_batch(batch).conditions
     ):
         return new_step_data()
     return batch
@@ -304,10 +304,7 @@ def predict_adata(
             step_data = _prediction_batch(inference_method, step_data)
             standalone = isinstance(inference_method, ODEInference) and step_data["n_obs"] is None
             if standalone:
-                requested = predict_kwargs.get("n_samples")
-                count = (inference_method.config.n_samples or 1) if requested is None else requested
-                if count < 1:
-                    raise ValueError("n_samples must be positive.")
+                count = inference_method.resolve_draws(predict_kwargs.get("n_samples")) or 1
                 if inference_method.latent is not None:
                     count = 1  # A fixed latent already contains every draw.
             else:

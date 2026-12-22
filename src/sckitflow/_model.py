@@ -11,7 +11,12 @@ model reads back under the package versions that saved it.
 
 .. code-block:: python
 
-    spec = ModelConfig(data=DataManagerConfig(...), module=NeuralVelocityConfig(), training=CFMTrainingConfig())
+    spec = ModelConfig(
+        data=DataManagerConfig(...),
+        module=NeuralVelocityConfig(),
+        flow=FlowConfig(initial=IsotropicGaussianNoiseSamplerConfig()),
+        training=CFMTrainingConfig(),
+    )
     model = spec.build(adata)
     datamodule = FlowDataModule(model.manager, model.dims, adata, batch_size=256)
     plan = TrainingPlan(model.training_method, torch.optim.Adam(model.module.parameters()))
@@ -32,14 +37,19 @@ from modelbinder.pretrained import PretrainedConfig, load_modules
 from modelbinder.registry import component
 
 from sckitflow._predict_direct import predict_direct
-from sckitflow.core.methods._base import (
+from sckitflow.core.methods import (
+    FlowConfig,
     InferenceMethodConfig,
+    NoiseSamplerConfig,
     SupportsInference,
     SupportsTraining,
     TrainingMethodConfig,
 )
 from sckitflow.core.nn._config import ModuleConfig
+from sckitflow.core.nn.fields._base import BaseNeuralFieldConfig
 from sckitflow.data._manager import DataManager, DataManagerConfig
+from sckitflow.data._sampling import selector_values
+from sckitflow.data.conditions import SourceConditionConfig
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -133,6 +143,8 @@ class ModelConfig(PretrainedConfig):
     """Builds the module from the data's dims."""
     training: TrainingMethodConfig
     inference: InferenceMethodConfig | None = None
+    flow: FlowConfig
+    """Shared initial distribution and training path."""
 
     def generate_model_card(self) -> str:
         """The folder's ``README.md``: a sckitflow model and how to load it."""
@@ -142,13 +154,30 @@ class ModelConfig(PretrainedConfig):
         """The model, its module sized by ``adata`` under :attr:`data`."""
         manager = self.data.build()
         dims = manager.get_data_dimensionalities(adata)
+        flow = self.flow.build()
         module = self.module.build(dims)
+        needs_source = flow.requires_source or getattr(module, "requires_source", False)
+        if needs_source and not selector_values(self.data.source):
+            raise ValueError("This flow requires a source selector in the data configuration.")
+        if (
+            dims.source_state_dim is not None
+            and not needs_source
+            and isinstance(self.flow.initial, NoiseSamplerConfig)
+            and isinstance(self.module, BaseNeuralFieldConfig)
+            and not (
+                self.module.condition_encoder
+                and any(isinstance(c, SourceConditionConfig) for c in self.data.conditions.values())
+            )
+        ):
+            raise ValueError("A noise start without source conditioning ignores the cross-space inputs.")
+        training = self.training.build(module, dims=dims, flow=flow)
+        inference = self.inference.build(module, dims=dims, flow=flow) if self.inference is not None else None
         return Model(
             self,
             manager,
             dims,
             module,
-            self.training.build(module, dims=dims),
-            self.inference.build(module, dims=dims) if self.inference is not None else None,
+            training,
+            inference,
             _condition_tables=manager.get_condition_tables(adata),
         )
